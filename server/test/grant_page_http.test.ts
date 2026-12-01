@@ -187,6 +187,11 @@ test("a finite long-term row's badge says 到期, while a permanent row says 永
   expect(html).toContain('<span class="badge">永久</span>');
   // The bare timestamp must not be the whole badge any more.
   expect(html).not.toContain(`<span class="badge">${expectedExpiry}</span>`);
+  // On a 390px phone the creation line must wrap as a whole, not inside the
+  // date: the phrase is one nowrap span, and the stylesheet backs it up.
+  const expectedCreated = `${finite!.created_at.slice(0, 16).replace("T", " ")} UTC`;
+  expect(html).toContain(`<span class="nowrap">创建于 ${expectedCreated}</span>`);
+  expect(html).toContain(".nowrap { white-space:nowrap; }");
 });
 
 test("add is two-step: the confirmation carries the risk warning and writes nothing", async () => {

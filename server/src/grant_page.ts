@@ -162,6 +162,7 @@ button.danger { background:#b3261e; }
 .row form { margin:0; flex:0 0 auto; }
 .row button { width:auto; padding:.45rem .7rem; font-size:.85rem; }
 .meta { margin-top:.15rem; font-size:.82rem; opacity:.7; word-break:break-word; }
+.nowrap { white-space:nowrap; }
 .badge { display:inline-block; margin-right:.35rem; padding:.05rem .4rem; border-radius:999px;
   font-size:.75rem; background:rgba(127,127,127,.16); }
 .empty { opacity:.7; font-size:.9rem; }
@@ -291,7 +292,7 @@ function grantRowHtml(row: GrantRowView): string {
         <div class="meta">
           <span class="badge">${escapeHtml(clientScopeLabel(ALL_CLIENTS))}</span>
           <span class="badge">${escapeHtml(validity)}</span>
-          创建于 ${escapeHtml(shortTime(row.created_at))}
+          <span class="nowrap">创建于 ${escapeHtml(shortTime(row.created_at))}</span>
         </div>
       </div>
       <form method="post" action="${GRANT_PAGE_PATH}">
