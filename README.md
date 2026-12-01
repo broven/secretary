@@ -26,15 +26,16 @@ $ secretary exec --reason "deploy needs the CF token" \
 
 Code agents need API keys, tokens, and passwords, but handing them a `.env`
 means every prompt-injected or simply confused agent holds your credentials
-forever. secretary replaces standing access with **per-use, human-approved,
-time-limited grants**:
+forever. secretary replaces standing access with **per-use, human-approved
+grants that stay finite unless you say otherwise**:
 
 - **Every use is authorized.** A request is either covered by an unexpired
   Grant or goes to the Owner's phone. No decision within the timeout →
   fail closed.
-- **Grants are narrow and expire.** Keyed by (caller, client, repo, item,
-  field) with TTLs of 1h / 8h / 7d / 30d, or permanently for that one client.
-  The same secret in a different repo needs its own approval.
+- **Grants are narrow and finite by default.** Keyed by (caller, client,
+  repo, item, field) with TTLs of 1h / 8h / 7d / 30d; a Grant is permanent only
+  when you pick 永久 on the card (that one client) or create a long-term grant
+  on the page. The same secret in a different repo needs its own approval.
 - **Inline code earns trust only on its own terms.** `sh -c`, `python -c`,
   `node -e` (and their combined-flag and `env`-wrapped variants) are never
   covered by an ordinary Grant. The card offers "this run only" first; its

@@ -729,7 +729,8 @@ test("/grants pages in place and revokes from the listing", async () => {
 
 test("permanent all-clients entries are labelled and the page link is appended", () => {
   const view = buildGrantsPage(
-    [makeEntry(1, { client_name: "所有客户端", permanent: true })],
+    // A purely permanent entry carries no finite expiry (a mixed one would).
+    [makeEntry(1, { client_name: "所有客户端", permanent: true, expires_at: undefined })],
     0,
     "https://infra.example.test:8787/repo-grants",
   );
@@ -739,6 +740,23 @@ test("permanent all-clients entries are labelled and the page link is appended",
   const empty = buildGrantsPage([], 0, "https://infra.example.test:8787/repo-grants");
   expect(empty.text).toContain("当前没有生效中的授权。");
   expect(empty.text).toContain("配置页：https://infra.example.test:8787/repo-grants");
+});
+
+test("/grants shows 部分永久 when one Approval mixes a permanent unit with a finite one", () => {
+  // One Approval can top up a permanently granted unit and a fresh unit at
+  // once (a later 1h press lands on both). Reporting "永久" alone would hide
+  // when the finite unit lapses.
+  const view = buildGrantsPage([
+    makeEntry(1, { permanent: true, expires_at: "2030-03-04T05:06:07.000Z" }),
+    // Pure permanent: no finite unit left, so no time to show.
+    makeEntry(2, { permanent: true, expires_at: undefined }),
+    // Pure finite: unchanged rendering.
+    makeEntry(3, { expires_at: "2030-05-06T07:08:09.000Z" }),
+  ], 0);
+  expect(view.text).toContain("普通到期：部分永久（最早有限到期 2030-03-04 05:06 UTC）");
+  expect(view.text).toContain("普通到期：永久");
+  expect(view.text).not.toContain("部分永久（最早有限到期 2030-05-06");
+  expect(view.text).toContain("普通到期：2030-05-06 07:08 UTC");
 });
 
 test("a full page of worst-case entries fits one message and every callback fits 64 bytes", () => {

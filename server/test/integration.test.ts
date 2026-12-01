@@ -73,6 +73,8 @@ type Stack = {
   url: string;
   token: string;
   client_id: string;
+  /** The registry, so a test can register a second Client's token. */
+  clients: ClientRegistry;
   telegram: FakeTelegram;
   approver: TelegramApprover;
   grants: GrantStore;
@@ -150,6 +152,7 @@ async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise
     url: `http://127.0.0.1:${server.port}`,
     token,
     client_id,
+    clients,
     telegram,
     approver,
     grants,
@@ -184,10 +187,10 @@ function requestBody(overrides: Record<string, unknown>, publicKeyJwk: JsonWebKe
   };
 }
 
-async function postRequest(stack: Stack, body: unknown) {
+async function postRequest(stack: Stack, body: unknown, token = stack.token) {
   const response = await fetch(`${stack.url}/v1/requests`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${stack.token}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   const text = await response.text();
@@ -853,6 +856,33 @@ describe("broker integration (fake telegram + fake vault)", () => {
     expect((await again).body).toEqual({ approved: false, denied_reason: "denied" });
   }, 20_000);
 
+  test("a permanent card grant covers only the Client that asked; a second Client still needs approval", async () => {
+    const stack = await startStack();
+    const first = postRequest(stack, requestBody({}, (await clientKeys()).publicKeyJwk));
+    await waitForMessages(stack.telegram, 1);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":approve_permanent"), OWNER);
+    expect((await first).body.ttl).toBe("permanent");
+
+    // Same repo, Item and Field, same command shape — a different registered
+    // Client. The card grant is scoped to the card's Client (ADR-0011), so this
+    // must park for approval instead of reusing the perennial row.
+    const second = stack.clients.add("second-agent");
+    const pending = postRequest(stack, requestBody({}, (await clientKeys()).publicKeyJwk), second.token);
+    await waitForMessages(stack.telegram, 2);
+    const card = stack.telegram.sentMessages[1];
+    expect(card.text).toContain("second-agent");
+    expect(card.reply_markup).toBeDefined();
+    stack.telegram.pressButton(firstCallback(stack.telegram, 1, ":deny"), OWNER);
+    expect((await pending).body).toEqual({ approved: false, denied_reason: "denied" });
+
+    // No row was minted for the second Client, and the first Client's row is
+    // untouched.
+    const rows = stack.grants.listAliveGrants();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].client_id).toBe(stack.client_id);
+    expect(rows[0].permanent).toBe(true);
+  }, 20_000);
+
   test("a permanent card grant covers no inline code, and a later 1h card press cannot shorten it", async () => {
     const stack = await startStack();
     const first = postRequest(stack, requestBody({}, (await clientKeys()).publicKeyJwk));
@@ -898,6 +928,14 @@ describe("broker integration (fake telegram + fake vault)", () => {
     const otherRow = rows.find((row) => row.item_id === "11111111-aaaa-bbbb-cccc-000000000002");
     expect(otherRow!.permanent).toBe(false);
     expect(otherRow!.ttl).toBe("1h");
+
+    // /grants must not hide the finite unit behind the permanent one.
+    stack.telegram.sendText("/grants", OWNER, "100");
+    await waitForMessages(stack.telegram, 4);
+    const listing = stack.telegram.sentMessages[3].text;
+    expect(listing).toContain("普通到期：部分永久（最早有限到期 ");
+    expect(listing).toContain("UTC）");
+    expect(listing).toContain("Other API（password）");
 
     // The wire still reports permanent coverage for the untouched row.
     const fast = await postRequest(stack, requestBody(

@@ -94,13 +94,15 @@ Neither approval path moves the other's expiry, and the Owner can withdraw the
 inline one alone. The Owner lists live Grants — one entry per Approval — with
 `/grants` in the Approver's chat (ADR-0009).
 
-A Grant with a **permanent** ordinary expiry (no expiry) is a **long-term
-grant**. The Repo Grants page and the admin CLI mint them for **all clients**
-(`*`); the 永久 button on an ordinary approval card mints one for the one Client
-on that card. Inline cards never offer it, so a long-term grant never carries
-inline permission, and the never-shorten rule is unchanged (permanent is the
-longest possible expiry). It is still one (repo, Item, Field) row, so the
-ordinary Grant rules — containment matching, Sighting on first reuse,
+A **long-term grant** is one the Owner creates ahead of time — on the Repo
+Grants page or with the admin CLI — instead of waiting for an agent to ask. It
+is written for **all clients** (`*`), and its ordinary expiry may be finite
+(1h / 8h / 7d / 30d) or **permanent** (no expiry). The 永久 button on an
+ordinary approval card also writes a permanent ordinary Grant, but for the one
+Client on that card. Inline cards never offer it, so a long-term grant never
+carries inline permission, and the never-shorten rule is unchanged (permanent
+is the longest possible expiry). It is still one (repo, Item, Field) row, so
+the ordinary Grant rules — containment matching, Sighting on first reuse,
 revocation — apply exactly as they do to any other card-minted Grant
 (ADR-0011).
 

@@ -358,8 +358,14 @@ function grantEntryText(entry: GrantListEntry, number: number): string {
   const items = entry.items
     .map((item) => `${item.name}（${item.fields.join("、")}）`)
     .join("；");
+  // One Approval can leave a MIXED set of rows: one unit granted forever, a
+  // later one only for an hour. Showing "永久" alone would hide the second
+  // unit's expiry, and showing only the finite time would hide that the rest
+  // never expires — say both.
   const ordinary = entry.permanent
-    ? "永久"
+    ? entry.expires_at
+      ? `部分永久（最早有限到期 ${shortTime(entry.expires_at)}）`
+      : "永久"
     : entry.expires_at ? shortTime(entry.expires_at) : "—（仅内联授权）";
   return [
     `#${number} ${limit(entry.repo, 100)}`,

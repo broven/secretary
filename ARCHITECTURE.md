@@ -6,9 +6,10 @@ Terminology: see [CONTEXT.md](./CONTEXT.md). Key decisions with their trade-offs
 ## Goal
 
 A publishable, self-hostable solution for letting code agents use Bitwarden /
-Vaultwarden secrets safely: every use is either covered by a time-limited Grant or
-approved by the Owner from Telegram, and the agent only ever sees the secrets as
-environment variables of the child process it asked to run.
+Vaultwarden secrets safely: every use is either covered by a Grant (finite by
+default, permanent only when explicitly granted) or approved by the Owner from
+Telegram, and the agent only ever sees the secrets as environment variables of
+the child process it asked to run.
 
 Non-goals: multi-owner / team approval flows, secret storage of its own (the vault
 stays the source of truth), Windows support for the CLI (macOS/Linux first).
