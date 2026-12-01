@@ -32,7 +32,13 @@ beforeEach(async () => {
   grantEntries = [];
   approvalRevocations = [];
   approver = new TelegramApprover(
-    { botToken: "TEST_TOKEN", chatId: "555", allowedUserIds: [ALLOWED_USER], apiBase: fake.url },
+    {
+      botToken: "TEST_TOKEN",
+      chatId: "555",
+      allowedUserIds: [ALLOWED_USER],
+      apiBase: fake.url,
+      grantPageUrl: "https://infra.example.test:8787/repo-grants",
+    },
     {
       onRevoke: (sightingId) => {
         revokedCalls.push(sightingId);
@@ -624,6 +630,9 @@ test("/grants from the Owner in the chat lists grants as plain text, silently", 
   expect(message.text).toContain("github.com/acme/repo-1");
   expect(message.text).toContain("Item 2（password）");
   expect(message.text).toContain("内联到期：2030-01-02 03:04 UTC");
+  expect(message.text).toContain("配置页：https://infra.example.test:8787/repo-grants");
+  // The link never carries the page token.
+  expect(message.text).not.toContain("token=");
   const buttons = keyboardButtons(0);
   // Only the entry with inline permission gets the inline-only button.
   expect(buttons.map((button) => button.callback_data)).toEqual([
@@ -672,6 +681,20 @@ test("/grants pages in place and revokes from the listing", async () => {
   await waitFor(() => fake.answeredCallbacks.length === 4);
   expect(fake.answeredCallbacks[3].text).toBe("无权操作");
   expect(approvalRevocations).toHaveLength(2);
+});
+
+test("permanent all-clients entries are labelled and the page link is appended", () => {
+  const view = buildGrantsPage(
+    [makeEntry(1, { client_name: "所有客户端", permanent: true })],
+    0,
+    "https://infra.example.test:8787/repo-grants",
+  );
+  expect(view.text).toContain("普通到期：永久");
+  expect(view.text).toContain("客户端：所有客户端");
+  expect(view.text).toContain("配置页：https://infra.example.test:8787/repo-grants");
+  const empty = buildGrantsPage([], 0, "https://infra.example.test:8787/repo-grants");
+  expect(empty.text).toContain("当前没有生效中的授权。");
+  expect(empty.text).toContain("配置页：https://infra.example.test:8787/repo-grants");
 });
 
 test("a full page of worst-case entries fits one message and every callback fits 64 bytes", () => {

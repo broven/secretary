@@ -9,7 +9,7 @@
 // report wall-clock timings. Cleans up the compose project at the end.
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,6 +18,8 @@ import {
   obtainUserApiKey,
   registerVaultwardenAccount,
 } from "../server/test/helpers/vaultwarden.ts";
+import { normalizeRepoIdentity } from "../cli/src/secretary.ts";
+import { GRANT_PAGE_PATH } from "../server/src/grant_page.ts";
 
 const REPO_ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const DEPLOY = join(REPO_ROOT, "deploy");
@@ -66,9 +68,12 @@ function reserveLoopbackPort(): PortReservation {
   };
 }
 
-async function run(argv: string[], opts: { env?: Record<string, string>; input?: string } = {}) {
+async function run(
+  argv: string[],
+  opts: { env?: Record<string, string>; input?: string; cwd?: string } = {},
+) {
   const child = Bun.spawn(argv, {
-    cwd: REPO_ROOT,
+    cwd: opts.cwd ?? REPO_ROOT,
     env: { ...process.env, ...opts.env },
     stdin: opts.input === undefined ? "ignore" : new TextEncoder().encode(opts.input),
     stdout: "pipe",
@@ -128,12 +133,16 @@ async function main() {
   const brokerPort = reserveLoopbackPort();
   const vaultwardenUrl = `https://localhost:${vaultwardenPort.port}`;
   const brokerUrl = `http://127.0.0.1:${brokerPort.port}`;
+  // Throwaway fixed page token (>=32 chars; production uses `openssl rand -hex 32`).
+  const grantPageToken = randomBytes(32).toString("base64url");
   const composeEnv = {
     BW_EMAIL: EMAIL,
     TELEGRAM_CHAT_ID: "0",
     TELEGRAM_ALLOWED_USER_IDS: "1",
     SECRETARY_BROKER_PORT: String(brokerPort.port),
     SECRETARY_VAULTWARDEN_PORT: String(vaultwardenPort.port),
+    GRANT_PAGE_TOKEN: grantPageToken,
+    PUBLIC_BASE_URL: brokerUrl,
   };
   let composeUp = false;
   try {
@@ -185,6 +194,22 @@ async function main() {
       throw new Error(`${error instanceof Error ? error.message : String(error)}\nbroker logs:\n${logs.stdout}\n${logs.stderr}`);
     }
 
+    log("checking the Repo Grants page fixed-token auth over HTTP");
+    const deniedPage = await fetch(`${brokerUrl}${GRANT_PAGE_PATH}`);
+    if (deniedPage.status !== 401) throw new Error(`repo grants page without token: HTTP ${deniedPage.status}`);
+    const login = await fetch(`${brokerUrl}${GRANT_PAGE_PATH}?token=${encodeURIComponent(grantPageToken)}`, {
+      redirect: "manual",
+    });
+    if (login.status !== 303) throw new Error(`repo grants page login: HTTP ${login.status}`);
+    const setCookie = login.headers.get("set-cookie") ?? "";
+    if (!setCookie.includes("HttpOnly")) throw new Error("repo grants page did not set an HttpOnly cookie");
+    const pageResponse = await fetch(`${brokerUrl}${GRANT_PAGE_PATH}`, {
+      headers: { Cookie: setCookie.split(";")[0]! },
+    });
+    if (pageResponse.status !== 200) throw new Error(`repo grants page with cookie: HTTP ${pageResponse.status}`);
+    if (!(await pageResponse.text()).includes("仓库授权")) throw new Error("repo grants page content missing");
+    log(`SMOKE PASSED: 0. repo grants page requires the fixed token and serves its list with the cookie`);
+
     log("issuing a client token");
     const added = await runOrDie([
       ...COMPOSE, "exec", "-T", "broker",
@@ -193,6 +218,15 @@ async function main() {
     const clientId = added.stdout.match(/client_id:\s+(\S+)/)?.[1];
     const token = added.stdout.match(/token:\s+(\S+)/)?.[1];
     if (!clientId || !token) throw new Error("could not parse client identity from client add output");
+
+    log("issuing a second client token (the \"another client\" in the long-term grant scenario)");
+    const secondClient = await runOrDie([
+      ...COMPOSE, "exec", "-T", "broker",
+      "bun", "run", "server/src/cli_admin.ts", "client", "add", "smoke-agent-2",
+    ], { env: composeEnv });
+    const secondClientId = secondClient.stdout.match(/client_id:\s+(\S+)/)?.[1];
+    const secondToken = secondClient.stdout.match(/token:\s+(\S+)/)?.[1];
+    if (!secondClientId || !secondToken) throw new Error("could not parse the second client identity");
 
     log("building the CLI binary");
     await runOrDie(["bash", join(REPO_ROOT, "cli", "build.sh")]);
@@ -234,10 +268,110 @@ async function main() {
       throw new Error(`second exec did not report grant reuse; stderr: ${second.stderr}`);
     }
 
+    // --- Long-term, all-clients Grant (issue #21) ---------------------------
+    const remote = await run(["git", "-C", REPO_ROOT, "remote", "get-url", "origin"]);
+    const repoIdentity = normalizeRepoIdentity(remote.stdout.trim() || undefined, REPO_ROOT);
+    const otherRepo = mkdtempSync(join(scratch, "other-repo-"));
+    const secondEnv = {
+      SECRETARY_URL: brokerUrl,
+      SECRETARY_TOKEN: secondToken,
+      SECRETARY_CLIENT_ID: secondClientId,
+    };
+    const adminGrant = (...args: string[]) => [
+      ...COMPOSE, "exec", "-T", "broker",
+      "bun", "run", "server/src/cli_admin.ts", "grant", ...args,
+    ];
+
+    log(`adding a permanent, all-clients grant for ${repoIdentity} / ${ITEM_NAME}.password`);
+    const adminAdded = await runOrDie(adminGrant(
+      "add", "--repo", repoIdentity, "--item", ITEM_NAME,
+      "--field", "password", "--ttl", "permanent", "--all-clients",
+    ), { env: composeEnv });
+    const adminApprovalId = adminAdded.stdout.match(/approval_id:\s+(\S+)/)?.[1];
+    if (!adminApprovalId) throw new Error(`grant add did not report an approval_id:\n${adminAdded.stdout}`);
+
+    log("scenario 1: another client in the granted repo must skip approval");
+    const grantedRun = await run(cliArgv, { env: secondEnv });
+    if (grantedRun.exitCode !== 0) throw new Error(`granted exec failed: ${grantedRun.stderr}`);
+    if (grantedRun.stdout !== SECRET_VALUE) {
+      throw new Error(`granted exec child env mismatch: got ${JSON.stringify(grantedRun.stdout)}`);
+    }
+    if (!grantedRun.stderr.includes("命中已有授权")) {
+      throw new Error(`granted exec did not report grant reuse; stderr: ${grantedRun.stderr}`);
+    }
+    if (!grantedRun.stderr.includes("永久")) {
+      throw new Error(`granted exec did not report the permanent validity; stderr: ${grantedRun.stderr}`);
+    }
+    log(`  CLI stderr: ${grantedRun.stderr.trim()}`);
+    log(`SMOKE PASSED: 1. another client in ${repoIdentity} hit the permanent all-clients grant without approval`);
+
+    log("scenario 1b: re-adding the same row with 1h must keep it permanent (never-shorten)");
+    const readded = await runOrDie(adminGrant(
+      "add", "--repo", repoIdentity, "--item", ITEM_NAME,
+      "--field", "password", "--ttl", "1h", "--all-clients",
+    ), { env: composeEnv });
+    if (!/ttl:\s+1h/.test(readded.stdout) || !/expires_at:\s+permanent/.test(readded.stdout)) {
+      throw new Error(`finite re-add changed the permanent row:\n${readded.stdout}`);
+    }
+    const stillPermanent = await run(cliArgv, { env: secondEnv });
+    if (stillPermanent.exitCode !== 0) throw new Error(`post-readd exec failed: ${stillPermanent.stderr}`);
+    if (stillPermanent.stdout !== SECRET_VALUE) {
+      throw new Error(`post-readd exec child env mismatch: got ${JSON.stringify(stillPermanent.stdout)}`);
+    }
+    if (!stillPermanent.stderr.includes("命中已有授权") || !stillPermanent.stderr.includes("永久")) {
+      throw new Error(`post-readd exec did not report permanent reuse; stderr: ${stillPermanent.stderr}`);
+    }
+    log(`  CLI stderr: ${stillPermanent.stderr.trim()}`);
+    log("SMOKE PASSED: 1b. a 1h re-add kept {reuse:true, ttl:permanent} and the CLI accepted it");
+
+    log("scenario 2: the same client and item in a different repo must still be approved");
+    // The CLI's wrapper script injects its own --cwd from the process cwd, so
+    // the mismatch scenario runs the same argv from a different directory.
+    const mismatchedRun = await run(cliArgv, { env: secondEnv, cwd: otherRepo });
+    if (mismatchedRun.exitCode !== 0) throw new Error(`repo-mismatch exec failed: ${mismatchedRun.stderr}`);
+    if (mismatchedRun.stdout !== SECRET_VALUE) {
+      throw new Error(`repo-mismatch exec child env mismatch: got ${JSON.stringify(mismatchedRun.stdout)}`);
+    }
+    if (mismatchedRun.stderr.includes("命中已有授权")) {
+      throw new Error(`repo-mismatch exec must not reuse a grant; stderr: ${mismatchedRun.stderr}`);
+    }
+    log("SMOKE PASSED: 2. a request from another repo went through approval (repo is part of the Grant key)");
+
+    log("scenario 3: after removing the grant, the same call must be approved again");
+    const removed = await runOrDie(adminGrant(
+      "remove", "--repo", repoIdentity, "--item", ITEM_NAME,
+      "--field", "password", "--all-clients",
+    ), { env: composeEnv });
+    if (!removed.stdout.includes("removed: 1")) {
+      throw new Error(`grant remove did not delete exactly one row:\n${removed.stdout}`);
+    }
+    const afterRemoval = await run(cliArgv, { env: secondEnv });
+    if (afterRemoval.exitCode !== 0) throw new Error(`post-removal exec failed: ${afterRemoval.stderr}`);
+    if (afterRemoval.stdout !== SECRET_VALUE) {
+      throw new Error(`post-removal exec child env mismatch: got ${JSON.stringify(afterRemoval.stdout)}`);
+    }
+    if (afterRemoval.stderr.includes("命中已有授权")) {
+      throw new Error(`post-removal exec must not reuse the deleted grant; stderr: ${afterRemoval.stderr}`);
+    }
+    log(`  CLI stderr: ${afterRemoval.stderr.trim()}`);
+    // The server must have written a NEW grant with a new approval_id, not
+    // resurrected the admin row. `grant list` reads the same SQLite the broker
+    // writes, through the admin CLI.
+    const listed = await runOrDie(adminGrant("list"), { env: composeEnv });
+    const regrant = listed.stdout.trim().split("\n").slice(1)
+      .map((line) => line.split("\t"))
+      .find((cols) => cols[1] === repoIdentity && cols[3] === "password" && cols[4] === secondClientId);
+    if (!regrant) throw new Error(`no post-approval grant for the second client:\n${listed.stdout}`);
+    if (regrant[8] === adminApprovalId) {
+      throw new Error(`the post-approval grant still carries the admin approval_id: ${adminApprovalId}`);
+    }
+    log(`SMOKE PASSED: 3. after removal the same call re-entered approval and wrote a new approval_id (${regrant[8]})`);
+
     log("");
     log("SMOKE PASSED");
     log(`  exec #1 (auto-approval path): ${firstMs} ms`);
     log(`  exec #2 (fast path):          ${secondMs} ms`);
+    log(`  long-term grant repo:         ${repoIdentity}`);
     log(`  total wall clock:             ${Date.now() - started} ms`);
   } finally {
     vaultwardenPort.release();

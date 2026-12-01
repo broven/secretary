@@ -24,7 +24,7 @@ import type {
   WriteDecision,
   WriteNote,
 } from "./approver.ts";
-import { isSecretGrantTtl, type ApprovalTtl } from "./types.ts";
+import type { ApprovalTtl, SecretGrantTtl } from "./types.ts";
 
 // ---------------------------------------------------------------------------
 // Rendering (ported from approval_telegram.ts)
@@ -358,10 +358,13 @@ function grantEntryText(entry: GrantListEntry, number: number): string {
   const items = entry.items
     .map((item) => `${item.name}（${item.fields.join("、")}）`)
     .join("；");
+  const ordinary = entry.permanent
+    ? "永久"
+    : entry.expires_at ? shortTime(entry.expires_at) : "—（仅内联授权）";
   return [
     `#${number} ${limit(entry.repo, 100)}`,
     `  条目：${limit(items, 160)}`,
-    `  普通到期：${entry.expires_at ? shortTime(entry.expires_at) : "—（仅内联授权）"}`,
+    `  普通到期：${ordinary}`,
     ...(entry.inline_expires_at ? [`  ⚠️ 内联到期：${shortTime(entry.inline_expires_at)}`] : []),
     `  客户端：${limit(entry.client_name, 40)}`,
   ].join("\n");
@@ -375,11 +378,13 @@ function grantEntryText(entry: GrantListEntry, number: number): string {
 export function buildGrantsPage(
   entries: GrantListEntry[],
   requestedPage: number,
+  grantPageUrl?: string,
 ): { page: number; text: string; reply_markup: TelegramInlineKeyboard } {
+  const footer = grantPageUrl ? `\n\n配置页：${grantPageUrl}` : "";
   const pages = Math.max(1, Math.ceil(entries.length / GRANTS_PAGE_SIZE));
   const page = Math.min(Math.max(0, Math.floor(requestedPage) || 0), pages - 1);
   if (entries.length === 0) {
-    return { page: 0, text: "当前没有生效中的授权。", reply_markup: { inline_keyboard: [] } };
+    return { page: 0, text: `当前没有生效中的授权。${footer}`, reply_markup: { inline_keyboard: [] } };
   }
   const slice = entries.slice(page * GRANTS_PAGE_SIZE, (page + 1) * GRANTS_PAGE_SIZE);
   const rows: TelegramInlineKeyboard["inline_keyboard"] = [];
@@ -404,7 +409,7 @@ export function buildGrantsPage(
   const text = [
     `🔑 生效中的授权：${entries.length} 条（第 ${page + 1}/${pages} 页，最早到期在前）`,
     "",
-    texts.join("\n\n"),
+    texts.join("\n\n") + footer,
   ].join("\n");
   return { page, text: limit(text, TELEGRAM_MESSAGE_LIMIT), reply_markup: { inline_keyboard: rows } };
 }
@@ -559,6 +564,12 @@ export type TelegramApproverConfig = {
    * and an edited card is one the Owner never learns about.
    */
   approvalCards?: number;
+  /**
+   * Owner-facing URL of the Repo Grants page (PUBLIC_BASE_URL + path). Listed
+   * on /grants WITHOUT a token: the token is a deployment secret and never
+   * goes through the Approver channel.
+   */
+  grantPageUrl?: string;
 };
 
 export type TelegramApproverHooks = {
@@ -589,6 +600,7 @@ export class TelegramApprover implements Approver {
   private readonly allowedUserIds: number[];
   private readonly apiBase: string;
   private readonly approvalCards: number;
+  private readonly grantPageUrl: string | undefined;
   private readonly hooks: TelegramApproverHooks;
   private readonly fetchImpl: typeof fetch;
   private readonly log: (msg: string) => void;
@@ -615,6 +627,7 @@ export class TelegramApprover implements Approver {
     this.allowedUserIds = [...config.allowedUserIds];
     this.apiBase = (config.apiBase ?? "https://api.telegram.org").replace(/\/+$/, "");
     this.approvalCards = Math.max(1, Math.floor(config.approvalCards ?? 1));
+    this.grantPageUrl = config.grantPageUrl || undefined;
     this.hooks = hooks;
     this.fetchImpl = deps.fetchImpl ?? fetch;
     this.log = deps.log ?? ((msg) => console.log(msg));
@@ -912,7 +925,7 @@ export class TelegramApprover implements Approver {
     if (String(message.chat?.id ?? "") !== this.chatId || !this.allowedUserIds.includes(fromId)) return;
     if (!this.hooks.listGrants) return;
     try {
-      const view = buildGrantsPage(await this.hooks.listGrants(), 0);
+      const view = buildGrantsPage(await this.hooks.listGrants(), 0, this.grantPageUrl);
       await this.sendInformational({
         text: view.text,
         disable_web_page_preview: true,
@@ -961,7 +974,7 @@ export class TelegramApprover implements Approver {
     const chatId = callback.message?.chat?.id;
     if (messageId === undefined || messageId === null || chatId === undefined || chatId === null) return;
     try {
-      const view = buildGrantsPage(await this.hooks.listGrants(), Number(pageText));
+      const view = buildGrantsPage(await this.hooks.listGrants(), Number(pageText), this.grantPageUrl);
       await this.api("editMessageText", {
         chat_id: chatId,
         message_id: messageId,
@@ -1152,6 +1165,14 @@ export class TelegramApprover implements Approver {
 
 }
 
+/**
+ * TTLs an approval card may hand out in this slice. "permanent" is
+ * deliberately absent: long-term/permanent grants are written only by the
+ * Repo Grants page and the admin CLI (ADR-0011). A card for a permanent TTL
+ * is a separate change and must add its own button and tests.
+ */
+const APPROVAL_CARD_TTLS: ReadonlySet<string> = new Set(["1h", "8h", "7d", "30d"]);
+
 function decisionForAction(
   actionKey: string,
   inlineShell: boolean,
@@ -1171,7 +1192,9 @@ function decisionForAction(
   if (actionKey === "approve_once") return inlineShell ? approve("once") : null;
   if (actionKey.startsWith("approve_")) {
     const ttl = actionKey.slice("approve_".length);
-    if (isSecretGrantTtl(ttl)) return approve(ttl);
+    // A forged approve_permanent is an unknown action, not a 5xx: reject it
+    // before it can ever reach the store.
+    if (APPROVAL_CARD_TTLS.has(ttl)) return approve(ttl as SecretGrantTtl);
   }
   return null;
 }

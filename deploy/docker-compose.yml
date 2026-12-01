@@ -43,6 +43,13 @@ services:
       # How long a one-time Entry Form link stays usable. The link IS the
       # capability to complete that one write, so keep this short.
       ENTRY_TTL_S: ${ENTRY_TTL_S:-}
+      # Optional Repo Grants page (/repo-grants): fixed token, empty = 404.
+      # The broker also accepts GRANT_PAGE_TOKEN_FILE (mount a docker secret
+      # and set that instead of this plain value).
+      GRANT_PAGE_TOKEN: ${GRANT_PAGE_TOKEN:-}
+      # External ORIGIN (scheme://host[:port], no path) used only to link
+      # /repo-grants from /grants.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       # Secrets come from docker secrets via _FILE variants (default).
       BW_CLIENTID_FILE: /run/secrets/bw_clientid
       BW_CLIENTSECRET_FILE: /run/secrets/bw_clientsecret

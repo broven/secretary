@@ -93,6 +93,14 @@ Neither approval path moves the other's expiry, and the Owner can withdraw the
 inline one alone. The Owner lists live Grants — one entry per Approval — with
 `/grants` in the Approver's chat (ADR-0009).
 
+A Grant minted from the Repo Grants page is a **long-term grant**: its ordinary
+expiry may be **permanent** (no expiry), and its client dimension may be
+**all clients** (`*`) instead of one Client. It never carries inline
+permission, and the never-shorten rule is unchanged (permanent is the longest
+possible expiry). It is still one (repo, Item, Field) row, so the ordinary
+Grant rules — containment matching, Sighting on first reuse, revocation —
+apply exactly as they do to a card-minted Grant (ADR-0011).
+
 ## Repo
 
 The identity of the codebase a Request originates from, derived from the git
@@ -166,6 +174,17 @@ the capability — whoever holds it can complete that one Create, and nothing
 else. Deliberately bound to no Approver channel, so a second channel needs no
 second design. Write-only, single-use, short-lived, and it never displays a
 value already in the vault.
+
+## Repo Grants page
+
+The Owner's phone-first settings page at `/repo-grants`, where long-term Grants
+are listed by repo and added or removed. It is *not* the Entry Form: its link
+is a long-lived settings surface, so it is unlocked by a fixed
+deployment-configured token (`GRANT_PAGE_TOKEN`) rather than a one-time nonce;
+the token is exchanged for an HttpOnly cookie and never appears in the
+`/grants` link. Adding is two-step and carries the warning that a Repo is
+client-reported and forgeable; every add and remove sends a silent Approver
+record (ADR-0011).
 
 ## Description
 

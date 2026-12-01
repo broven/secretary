@@ -8,6 +8,7 @@ import { createAutoApprover } from "./approver_auto.ts";
 import { TelegramApprover } from "./approver_telegram.ts";
 import { ClientRegistry } from "./clients.ts";
 import { loadConfig } from "./config.ts";
+import { createGrantPage, GRANT_PAGE_PATH } from "./grant_page.ts";
 import { GrantStore, listGrantEntries } from "./grants.ts";
 import { startHttpServer } from "./http.ts";
 import { RequestBroker } from "./requests.ts";
@@ -57,6 +58,7 @@ async function main(): Promise<void> {
         chatId: config.telegram_chat_id,
         allowedUserIds: config.telegram_allowed_user_ids,
         approvalCards: config.approval_cards,
+        grantPageUrl: config.public_base_url ? `${config.public_base_url}${GRANT_PAGE_PATH}` : undefined,
       },
       {
         onRevoke: (sightingId) => grants.revokeByHandle(sightingId),
@@ -97,6 +99,22 @@ async function main(): Promise<void> {
           "account's PERSONAL space, invisible to every other account",
   );
 
+  const grantPage = createGrantPage({
+    store: grants,
+    vault,
+    token: config.grant_page_token,
+    // An admin grant change touches no vault data, but it is still a change
+    // the Owner must hear about: reuse the existing silent write-note channel.
+    notify: (note) => approver.notifyWrite(note),
+    log,
+  });
+  log(
+    grantPage.enabled
+      ? `repo grants page: enabled at ${GRANT_PAGE_PATH}`
+      : `repo grants page: disabled (GRANT_PAGE_TOKEN unset) — ${GRANT_PAGE_PATH} returns 404`,
+  );
+  if (config.public_base_url) log(`public base URL: ${config.public_base_url}`);
+
   startHttpServer({
     clients,
     broker,
@@ -105,6 +123,7 @@ async function main(): Promise<void> {
     hostname: config.listen_addr.hostname,
     port: config.listen_addr.port,
     approvalTimeoutMs: config.approval_timeout_s * 1000,
+    grantPage,
     log,
   });
 

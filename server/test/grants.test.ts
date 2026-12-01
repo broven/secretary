@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  ALL_CLIENTS,
   assertSecretGrantKey,
   commandFingerprint,
   commandSightingKey,
@@ -8,6 +12,7 @@ import {
   GrantRevokedDuringApprovalError,
   GrantStore,
   listGrantEntries,
+  PERMANENT_COVERAGE_MS,
   type SecretGrantIdentity,
   secretGrantKey,
 } from "../src/grants.ts";
@@ -483,11 +488,10 @@ describe("inline permission (ADR-0009)", () => {
   const keyA = secretGrantKey(identity, unitA);
   const keyB = secretGrantKey(identity, unitB);
 
-  /** Until when the stored row for `key` covers a Request of this kind, or null. */
+  /** Until when (unix ms) the stored row for `key` covers a Request of this kind, or null. */
   function covers(store: GrantStore, key: string, inline: boolean, nowMs: number): number | null {
     const grant = store.findActive([key]).get(key);
-    const until = grant ? grantCoverageExpiry(grant, inline, nowMs) : null;
-    return until === null ? null : Date.parse(until);
+    return grant ? grantCoverageExpiry(grant, inline, nowMs) : null;
   }
 
   test("coverage matrix: inline needs inline permission; ordinary takes either", () => {
@@ -595,6 +599,162 @@ describe("inline permission (ADR-0009)", () => {
     expect(grantCoverageExpiry(grant, true, nowMs)).toBeNull();
     // Idempotent: a second boot does not try to add the column again.
     expect(() => new GrantStore(db, () => nowMs)).not.toThrow();
+  });
+});
+
+describe("permanent grants", () => {
+  const keyA = secretGrantKey(identity, unitA);
+
+  test("stores the 0 sentinel, survives sweep, and covers ordinary requests forever", () => {
+    const { store, clock } = makeStore();
+    const [grant] = store.save(identity, [unitA], "permanent", APPROVAL_ID);
+    expect(grant.permanent).toBe(true);
+    expect(grant.ttl).toBe("permanent");
+    expect(grant.expires_at).toBe(new Date(0).toISOString());
+
+    // Far past any finite TTL: the row must still be there.
+    clock.advance(5 * 365 * DAY_MS);
+    store.sweep();
+    const found = store.findActive([keyA]).get(keyA)!;
+    expect(found.permanent).toBe(true);
+    expect(grantCoverageExpiry(found, false, clock.now())).toBe(PERMANENT_COVERAGE_MS);
+    // Ordinary permission never implies inline permission (ADR-0009).
+    expect(grantCoverageExpiry(found, true, clock.now())).toBeNull();
+  });
+
+  test("never shortens: a finite approval cannot cut a permanent row; a finite row can become permanent", () => {
+    const { store, db } = makeStore();
+    store.save(identity, [unitA], "permanent", APPROVAL_ID);
+    const [afterShort] = store.save(identity, [unitA], "1h", "approval_short0001");
+    // The ttl label follows the last approval, but the coverage is still the
+    // 0 sentinel — which is why permanence is read from expires_at, not ttl.
+    expect(afterShort.ttl).toBe("1h");
+    expect(afterShort.permanent).toBe(true);
+    const raw = db.query<{ expires_at: number }, [string]>(
+      "SELECT expires_at FROM secret_grants WHERE grant_key = ?",
+    ).get(keyA);
+    expect(raw?.expires_at).toBe(0);
+
+    store.save(identity, [unitB], "1h", "approval_short0002");
+    const [afterLong] = store.save(identity, [unitB], "permanent", "approval_long00001");
+    expect(afterLong.permanent).toBe(true);
+  });
+
+  test("inline permission cannot be permanent", () => {
+    const { store } = makeStore();
+    expect(() => store.save(
+      identity, [unitA], "permanent", APPROVAL_ID, undefined, undefined, undefined, { inline: true },
+    )).toThrow("inline");
+  });
+
+  test("a v3 inline-only row (expires_at 0) is migrated, never read as permanent", () => {
+    const db = new Database(":memory:");
+    const nowMs = 1_700_000_000_000;
+    db.run(`CREATE TABLE secret_grants (
+      grant_key TEXT PRIMARY KEY, caller_id TEXT NOT NULL, client_id TEXT NOT NULL,
+      repo TEXT NOT NULL, item_id TEXT NOT NULL, field TEXT NOT NULL, ttl TEXT NOT NULL,
+      approval_id TEXT NOT NULL, decided_by TEXT, decided_at TEXT,
+      expires_at INTEGER NOT NULL, inline_expires_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+    db.run(
+      `INSERT INTO secret_grants VALUES (?, ?, ?, ?, ?, ?, '1h', ?, NULL, NULL, 0, ?, ?, ?)`,
+      [keyA, identity.caller_id, identity.client_id, identity.repo, unitA.item_id, unitA.field,
+        APPROVAL_ID, nowMs + HOUR_MS, nowMs, nowMs],
+    );
+    const store = new GrantStore(db, () => nowMs);
+    const grant = store.findActive([keyA]).get(keyA)!;
+    expect(grant.permanent).toBe(false);
+    // "No ordinary permission" is now just past the epoch, not the permanent 0.
+    expect(Date.parse(grant.expires_at)).toBe(1);
+    // Inline permission still covers ordinary commands while it lasts (inline ⊇ ordinary).
+    expect(grantCoverageExpiry(grant, false, nowMs)).toBe(nowMs + HOUR_MS);
+    expect(grantCoverageExpiry(grant, true, nowMs)).toBe(nowMs + HOUR_MS);
+    // And the migration is idempotent across restarts.
+    expect(() => new GrantStore(db, () => nowMs)).not.toThrow();
+  });
+
+  test("a permanent ordinary row with a finite inline expiry survives a store reopen", () => {
+    const dir = mkdtempSync(join(tmpdir(), "secretary-grants-"));
+    const path = join(dir, "grants.sqlite");
+    const nowMs = 1_700_000_000_000;
+    try {
+      let db = new Database(path, { create: true });
+      const store = new GrantStore(db, () => nowMs);
+      store.save(identity, [unitA], "permanent", APPROVAL_ID);
+      store.save(identity, [unitA], "1h", "approval_inline99", undefined, undefined, undefined, { inline: true });
+      expect(db.query<{ expires_at: number }, [string]>(
+        "SELECT expires_at FROM secret_grants WHERE grant_key = ?",
+      ).get(keyA)?.expires_at).toBe(0);
+      db.close();
+
+      // Reopen: the one-time migration must not rewrite a post-upgrade row.
+      db = new Database(path);
+      const reopened = new GrantStore(db, () => nowMs);
+      const grant = reopened.findActive([keyA]).get(keyA)!;
+      expect(grant.permanent).toBe(true);
+      expect(Date.parse(grant.inline_expires_at!)).toBe(nowMs + HOUR_MS);
+      expect(grantCoverageExpiry(grant, false, nowMs)).toBe(PERMANENT_COVERAGE_MS);
+      expect(grantCoverageExpiry(grant, true, nowMs)).toBe(nowMs + HOUR_MS);
+      expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(1);
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("all-clients grants", () => {
+  const keyA = secretGrantKey(identity, unitA);
+  const otherClient = { ...identity, caller_id: "other-client", client_id: "another-uuid" };
+
+  test("one wildcard row covers any client; the key hashes client_id *", () => {
+    const { store, clock } = makeStore();
+    store.saveLongTerm(identity.repo, [unitA], "8h", "admin-abc123456789");
+    const hit = store.findActiveForRequest(otherClient, [unitA], false)
+      .get(secretGrantKey(otherClient, unitA))!;
+    expect(hit.client_id).toBe(ALL_CLIENTS);
+    expect(hit.caller_id).toBe(ALL_CLIENTS);
+    expect(hit.approval_id).toBe("admin-abc123456789");
+    expect(grantCoverageExpiry(hit, false, clock.now())).toBe(clock.now() + 8 * HOUR_MS);
+    // Ordinary permission only: an all-clients row never covers inline code.
+    expect(grantCoverageExpiry(hit, true, clock.now())).toBeNull();
+  });
+
+  test("exact and wildcard rows coexist; coverage takes the longer one, revoke stays scoped", () => {
+    const { store } = makeStore();
+    store.saveLongTerm(identity.repo, [unitA], "1h", "admin-aaaa11110000");
+    store.save(identity, [unitA], "8h", APPROVAL_ID);
+    // The exact row lasts longer and wins.
+    expect(store.findActiveForRequest(identity, [unitA], false).get(keyA)!.client_id).toBe(identity.client_id);
+    // A permanent wildcard row outlasts it.
+    store.saveLongTerm(identity.repo, [unitA], "permanent", "admin-bbbb22220000");
+    const wildcard = store.findActiveForRequest(identity, [unitA], false).get(keyA)!;
+    expect(wildcard.client_id).toBe(ALL_CLIENTS);
+    expect(wildcard.permanent).toBe(true);
+    // Revoking the wildcard row leaves the ordinary approval untouched.
+    expect(store.revokeLongTerm(wildcard.grant_key)).toBe(1);
+    expect(store.findActiveForRequest(identity, [unitA], false).get(keyA)!.client_id).toBe(identity.client_id);
+  });
+
+  test("revokeLongTerm refuses an ordinary Approval's row", () => {
+    const { store } = makeStore();
+    store.save(identity, [unitA], "8h", APPROVAL_ID);
+    expect(store.revokeLongTerm(keyA)).toBe(0);
+    expect(store.findActive([keyA]).size).toBe(1);
+  });
+
+  test("long-term listing and known repos stay scoped to what the page owns", () => {
+    const { store } = makeStore();
+    store.save(identity, [unitA], "8h", APPROVAL_ID);
+    store.saveLongTerm("github.com/acme/other", [unitB], "permanent", "admin-cccc33330000");
+    const rows = store.listLongTermGrants();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].repo).toBe("github.com/acme/other");
+    expect(rows[0].permanent).toBe(true);
+    expect(store.knownRepos()).toContain(identity.repo);
+    expect(store.knownRepos()).toContain("github.com/acme/other");
+    // /grants revokes by approval id, exactly like a card-minted row.
+    expect(store.revokeApproval("admin-cccc33330000")).toBe(1);
+    expect(store.listLongTermGrants()).toHaveLength(0);
   });
 });
 

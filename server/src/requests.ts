@@ -10,7 +10,9 @@ import {
   grantCoverageExpiry,
   GrantRevokedDuringApprovalError,
   GrantStore,
+  PERMANENT_COVERAGE_MS,
   secretGrantKey,
+  type SecretGrant,
   type SecretGrantIdentity,
   type SecretGrantUnit,
 } from "./grants.ts";
@@ -27,6 +29,7 @@ import {
   secretGrantTtlHours,
   UUID,
   type ApprovalTtl,
+  type SecretGrantTtl,
 } from "./types.ts";
 import { isValidFieldName, valueKey, type ResolvedItem, type Vault } from "./vault.ts";
 
@@ -232,8 +235,20 @@ export function parseRequestBody(value: unknown): ParsedRequest {
 
 export const ONCE_LEASE_MS = 5 * 60 * 1000;
 
-export function leaseExpiresAt(ttl: ApprovalTtl, now: number): string {
-  const ms = ttl === "once" ? ONCE_LEASE_MS : secretGrantTtlHours(ttl) * 60 * 60 * 1000;
+/**
+ * The TTL label the wire should carry for a covering row. A permanent
+ * ordinary permission is reported as "permanent" even when a later finite
+ * approval overwrote the row's `ttl` label — the label must follow what the
+ * row actually covers, not the last decision that touched it (the CLI would
+ * otherwise reject `{ttl:"1h", expires_at:0}` as an invalid lease).
+ */
+function effectiveGrantTtl(grant: SecretGrant, inline: boolean): SecretGrantTtl {
+  return !inline && grant.permanent ? "permanent" : grant.ttl;
+}
+
+export function leaseExpiresAt(ttl: ApprovalTtl, now: number): string | 0 {
+  if (ttl === "permanent") return 0;
+  const ms = ttl === "once" ? ONCE_LEASE_MS : secretGrantTtlHours(ttl)! * 60 * 60 * 1000;
   return new Date(now + ms).toISOString();
 }
 
@@ -339,19 +354,32 @@ export class RequestBroker {
     }));
 
     // Fast path. Inline code is covered only by inline permission; an
-    // ordinary command by either kind (grantCoverageExpiry).
-    const active = this.deps.grants.findActive(grantKeys);
-    const coveredUntil = grantKeys.map((key) => {
-      const grant = active.get(key);
-      return grant ? grantCoverageExpiry(grant, inlineShell, this.now()) : null;
+    // ordinary command by either kind (grantCoverageExpiry). A request is
+    // covered by an exact-client row or an all-clients row; when both would
+    // cover it, the one that lasts longer wins (pickCoveredGrant).
+    const exactKeys = units.map((unit) => secretGrantKey(identity, unit));
+    const active = this.deps.grants.findActiveForRequest(identity, units, inlineShell);
+    const covered = units.map((_, index) => {
+      const grant = active.get(exactKeys[index]);
+      if (!grant) return null;
+      const until = grantCoverageExpiry(grant, inlineShell, this.now());
+      return until === null ? null : { grant, until };
     });
-    if (coveredUntil.every((until) => until !== null)) {
-      const grants = grantKeys.map((key) => active.get(key)!);
-      // The reuse window ends when the earliest unit expires — after that the set no longer hits.
-      const expiresAt = (coveredUntil as string[]).sort()[0];
-      const ttl = grants.map((grant) => grant.ttl)
-        .sort((a, b) => secretGrantTtlHours(a) - secretGrantTtlHours(b))[0];
-      const sighting = this.deps.grants.recordSighting(identity, commandHash, grantKeys);
+    if (covered.every((hit) => hit !== null)) {
+      const hits = covered as Array<{ grant: SecretGrant; until: number }>;
+      // The reuse window ends when the earliest unit expires — after that the
+      // set no longer hits. A permanent unit contributes the sentinel.
+      const expiresAtMs = Math.min(...hits.map((hit) => hit.until));
+      const expiresAt = expiresAtMs === PERMANENT_COVERAGE_MS
+        ? 0
+        : new Date(expiresAtMs).toISOString();
+      // The effective coverage window decides the TTL label: the earliest
+      // expiring unit is the one that bounds this request.
+      const ttl = hits
+        .map((hit) => ({ until: hit.until, ttl: effectiveGrantTtl(hit.grant, inlineShell) }))
+        .sort((a, b) => a.until - b.until)[0].ttl;
+      const hitKeys = hits.map((hit) => hit.grant.grant_key);
+      const sighting = this.deps.grants.recordSighting(identity, commandHash, hitKeys);
       if (!sighting.seen_before) {
         const card: SightingCard = {
           id: request.request_id,
@@ -360,20 +388,20 @@ export class RequestBroker {
           inline_shell: inlineShell,
           // Offer "revoke only the inline part" whenever there is one to revoke,
           // even when this particular command was an ordinary one.
-          inline_grant: grants.some((grant) => grantCoverageExpiry(grant, true, this.now()) !== null),
+          inline_grant: hits.some((hit) => grantCoverageExpiry(hit.grant, true, this.now()) !== null),
           items: cardItems,
           repo: request.repo,
           host: request.host,
           user: request.user,
           agent: request.agent || undefined,
           client_name: client.name,
-          expires_at: expiresAt,
-          grant_keys: grantKeys,
+          expires_at: expiresAtMs === PERMANENT_COVERAGE_MS ? "永久" : new Date(expiresAtMs).toISOString(),
+          grant_keys: hitKeys,
         };
         // Persist the revoke-button mapping BEFORE the notification goes
         // out, so the button resolves even across a broker restart.
         try {
-          this.deps.grants.saveRevokeHandle(request.request_id, grantKeys);
+          this.deps.grants.saveRevokeHandle(request.request_id, hitKeys);
         } catch (error) {
           this.log(`saving revoke handle failed: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -388,10 +416,10 @@ export class RequestBroker {
         approved: true,
         ttl,
         expires_at: expiresAt,
-        lease_id: grants[0].approval_id,
+        lease_id: hits[0].grant.approval_id,
         grant_reused: true,
-        decided_by: grants[0].decided_by,
-        decided_at: grants[0].decided_at,
+        decided_by: hits[0].grant.decided_by,
+        decided_at: hits[0].grant.decided_at,
         credential_envelope: envelope,
       };
     }
@@ -421,7 +449,7 @@ export class RequestBroker {
     // Inline: a TTL mints inline permission; anything else is "once" (this
     // run, nothing remembered) — never a wider fallback. Ordinary: always a
     // TTL, "once" is never offered there.
-    const ttl: ApprovalTtl = isSecretGrantTtl(decision.ttl) ? decision.ttl : (inlineShell ? "once" : "1h");
+    let ttl: ApprovalTtl = isSecretGrantTtl(decision.ttl) ? decision.ttl : (inlineShell ? "once" : "1h");
     let expiresAt = leaseExpiresAt(ttl, this.now());
     if (ttl !== "once") {
       let saved;
@@ -442,10 +470,14 @@ export class RequestBroker {
         }
         throw error;
       }
-      expiresAt = saved.map((grant) => grantCoverageExpiry(grant, inlineShell, this.now())!).sort()[0];
+      const coverageUntil = Math.min(...saved.map((grant) => grantCoverageExpiry(grant, inlineShell, this.now())!));
+      expiresAt = coverageUntil === PERMANENT_COVERAGE_MS ? 0 : new Date(coverageUntil).toISOString();
+      // A finite approval that lands on an already-permanent row keeps the
+      // row permanent (never-shorten); say so on the wire too.
+      if (!inlineShell && coverageUntil === PERMANENT_COVERAGE_MS) ttl = "permanent";
       // The command just reviewed on the card must be remembered, or the next
       // fast-path hit would immediately re-notify.
-      this.deps.grants.recordSighting(identity, commandHash, grantKeys);
+      this.deps.grants.recordSighting(identity, commandHash, exactKeys);
     }
     const envelope = await this.encryptForRequest(request, units);
     this.log(`request ${request.request_id}: approved ttl=${ttl} by ${decision.decided_by ?? "?"}`);

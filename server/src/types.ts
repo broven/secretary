@@ -6,19 +6,27 @@ import type { SecretField } from "./vault.ts";
 
 export type { SecretField };
 
-/** Grant TTL choices; "once" is the inline-shell-only "this run, no grant" pass. */
-export type SecretGrantTtl = "1h" | "8h" | "7d" | "30d";
+/**
+ * Grant TTL choices; "once" is the inline-shell-only "this run, no grant" pass.
+ *
+ * "permanent" is not an approval-card choice (that is a separate ticket): it is
+ * only written by the Owner's Repo Grants page and by the admin CLI, and it
+ * stores the sentinel `expires_at = 0` instead of a timestamp.
+ */
+export type SecretGrantTtl = "1h" | "8h" | "7d" | "30d" | "permanent";
 export type ApprovalTtl = SecretGrantTtl | "once";
 
-export const SECRET_GRANT_TTLS: readonly SecretGrantTtl[] = ["1h", "8h", "7d", "30d"];
-const TTL_HOURS: Readonly<Record<SecretGrantTtl, number>> = { "1h": 1, "8h": 8, "7d": 168, "30d": 720 };
+export const SECRET_GRANT_TTLS: readonly SecretGrantTtl[] = ["1h", "8h", "7d", "30d", "permanent"];
+const TTL_HOURS: Readonly<Record<Exclude<SecretGrantTtl, "permanent">, number>> =
+  { "1h": 1, "8h": 8, "7d": 168, "30d": 720 };
 
 export function isSecretGrantTtl(value: unknown): value is SecretGrantTtl {
   return typeof value === "string" && (SECRET_GRANT_TTLS as readonly string[]).includes(value);
 }
 
-export function secretGrantTtlHours(ttl: SecretGrantTtl): number {
-  return TTL_HOURS[ttl];
+/** Hours a finite TTL covers; null for the permanent sentinel. */
+export function secretGrantTtlHours(ttl: SecretGrantTtl): number | null {
+  return ttl === "permanent" ? null : TTL_HOURS[ttl];
 }
 
 export type WireBinding = { field: SecretField; env: string };
@@ -55,7 +63,8 @@ export type RequestResult =
   | {
     approved: true;
     ttl: ApprovalTtl;
-    expires_at: string;
+    /** ISO timestamp, or the `0` sentinel when the covering Grant is permanent. */
+    expires_at: string | 0;
     lease_id: string;
     grant_reused?: boolean;
     decided_by?: string;

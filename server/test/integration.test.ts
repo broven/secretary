@@ -72,6 +72,7 @@ class FakeVault implements Vault {
 type Stack = {
   url: string;
   token: string;
+  client_id: string;
   telegram: FakeTelegram;
   approver: TelegramApprover;
   grants: GrantStore;
@@ -88,7 +89,7 @@ async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise
   const db = new Database(":memory:");
   const grants = new GrantStore(db);
   const clients = new ClientRegistry(db);
-  const { token } = clients.add("test-agent");
+  const { client_id, token } = clients.add("test-agent");
   const vault = new FakeVault([
     {
       item_id: "11111111-aaaa-bbbb-cccc-000000000001",
@@ -148,6 +149,7 @@ async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise
   const stack: Stack = {
     url: `http://127.0.0.1:${server.port}`,
     token,
+    client_id,
     telegram,
     approver,
     grants,
@@ -673,7 +675,163 @@ describe("broker integration (fake telegram + fake vault)", () => {
     );
     expect(credentials).toEqual({ DEV_TOKEN: "dev-secret" });
   }, 15_000);
-});
+
+  test("an all-clients permanent Grant covers another client's ordinary request and is revocable from its Sighting", async () => {
+    const stack = await startStack();
+    const [item] = await stack.vault.resolveByName(["Example API"]);
+    stack.grants.saveLongTerm(
+      "github.com/example/repo",
+      [{ item_id: item!.item_id, field: "password" }],
+      "permanent",
+      stack.grants.newLongTermApprovalId(),
+      "owner",
+      new Date().toISOString(),
+    );
+
+    const keys = await clientKeys();
+    const body = requestBody({ command_argv: ["deploy-tool", "run"] }, keys.publicKeyJwk);
+    const fast = await postRequest(stack, body);
+    expect(fast.status).toBe(200);
+    expect(fast.body.approved).toBe(true);
+    expect(fast.body.grant_reused).toBe(true);
+    expect(fast.body.ttl).toBe("permanent");
+    // The permanent sentinel on the wire, not a far-future timestamp.
+    expect(fast.body.expires_at).toBe(0);
+    const credentials = await decryptCredentialEnvelope(
+      fast.body.credential_envelope,
+      keys.privateKey,
+      body.request_id as string,
+    );
+    expect(credentials).toEqual({ EXAMPLE_TOKEN: "example-secret-value" });
+
+    // No approval card: the only message is a silent Sighting that names the
+    // permanent reuse and carries the all-clients row's revoke handle.
+    await waitForMessages(stack.telegram, 1);
+    expect(stack.telegram.sentMessages[0].disable_notification).toBe(true);
+    expect(stack.telegram.sentMessages[0].text).toContain("免审");
+    expect(stack.telegram.sentMessages[0].text).toContain("永久");
+
+    const revokeData = firstCallback(stack.telegram, 0, "rv:");
+    const answeredBefore = stack.telegram.answeredCallbacks.length;
+    stack.telegram.pressButton(revokeData, OWNER);
+    const deadline = Date.now() + 3_000;
+    while (stack.telegram.answeredCallbacks.length <= answeredBefore) {
+      if (Date.now() > deadline) throw new Error("revoke callback was never processed");
+      await Bun.sleep(20);
+    }
+    expect(await listGrantEntries(stack.grants)).toEqual([]);
+
+    // Revoked: the next identical request must ask again.
+    const pending = postRequest(stack, requestBody(
+      { command_argv: ["deploy-tool", "run"] },
+      (await clientKeys()).publicKeyJwk,
+    ));
+    await waitForMessages(stack.telegram, 2);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 1, ":deny"), OWNER);
+    expect((await pending).body).toEqual({ approved: false, denied_reason: "denied" });
+  }, 20_000);
+
+  test("an all-clients ordinary Grant covers neither inline code nor another repo", async () => {
+    const stack = await startStack();
+    const [item] = await stack.vault.resolveByName(["Example API"]);
+    stack.grants.saveLongTerm(
+      "github.com/example/repo",
+      [{ item_id: item!.item_id, field: "password" }],
+      "permanent",
+      stack.grants.newLongTermApprovalId(),
+      "owner",
+      new Date().toISOString(),
+    );
+
+    // Inline code needs the separate inline permission (ADR-0009); the grant
+    // is ordinary-only, so this must park.
+    const inline = postRequest(stack, requestBody(
+      { command_argv: ["sh", "-c", "echo hi"] },
+      (await clientKeys()).publicKeyJwk,
+    ));
+    await waitForMessages(stack.telegram, 1);
+    expect(stack.telegram.sentMessages[0].text).toContain("内联");
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":deny"), OWNER);
+    expect((await inline).body).toEqual({ approved: false, denied_reason: "denied" });
+
+    // Same Item and Client, different repo: the repo is part of the Grant key.
+    const otherRepo = postRequest(stack, requestBody(
+      { repo: "github.com/example/other", command_argv: ["deploy-tool", "run"] },
+      (await clientKeys()).publicKeyJwk,
+    ));
+    await waitForMessages(stack.telegram, 2);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 1, ":deny"), OWNER);
+    expect((await otherRepo).body).toEqual({ approved: false, denied_reason: "denied" });
+  }, 20_000);
+  test("a finite approval on an already-permanent row still reports ttl permanent", async () => {
+    const stack = await startStack();
+    const [item] = await stack.vault.resolveByName(["Example API"]);
+    const identity = {
+      caller_id: "test-agent",
+      client_id: stack.client_id,
+      repo: "github.com/example/repo",
+    };
+    const unit = [{ item_id: item!.item_id, field: "password" as const }];
+    stack.grants.save(identity, unit, "permanent", "approval_perm0001");
+    // A later finite approval on the same row must not shorten it, and the
+    // wire must not claim a finite TTL while `expires_at` is the 0 sentinel.
+    const [after] = stack.grants.save(identity, unit, "1h", "approval_hour0001");
+    expect(after.permanent).toBe(true);
+
+    const keys = await clientKeys();
+    const body = requestBody({ command_argv: ["deploy-tool", "run"] }, keys.publicKeyJwk);
+    const fast = await postRequest(stack, body);
+    expect(fast.status).toBe(200);
+    expect(fast.body.grant_reused).toBe(true);
+    expect(fast.body.ttl).toBe("permanent");
+    expect(fast.body.expires_at).toBe(0);
+    const credentials = await decryptCredentialEnvelope(
+      fast.body.credential_envelope,
+      keys.privateKey,
+      body.request_id as string,
+    );
+    expect(credentials).toEqual({ EXAMPLE_TOKEN: "example-secret-value" });
+  }, 20_000);
+
+  test("a forged approve_permanent callback is refused and mints no permanent grant", async () => {
+    const stack = await startStack();
+    const keys = await clientKeys();
+    const body = requestBody({}, keys.publicKeyJwk);
+    const pending = postRequest(stack, body);
+    await waitForMessages(stack.telegram, 1);
+
+    stack.telegram.pressButton(`ap:${body.request_id}:approve_permanent`, OWNER);
+    const deadline = Date.now() + 3_000;
+    while (!stack.telegram.answeredCallbacks.some((answer) => answer.text === "未知操作")) {
+      if (Date.now() > deadline) throw new Error("forged permanent callback was not rejected");
+      await Bun.sleep(20);
+    }
+    // Still parked: a denied decision is the only way to settle it.
+    stack.telegram.pressButton(`ap:${body.request_id}:deny`, OWNER);
+    const result = await pending;
+    expect(result.status).toBe(200);
+    expect(result.body).toEqual({ approved: false, denied_reason: "denied" });
+
+    // Same on an inline card: the old code would have reached save() and
+    // thrown "inline permission cannot be permanent" (a 5xx in-band error).
+    const inlineBody = requestBody(
+      { command_argv: ["sh", "-c", "echo hi"] },
+      (await clientKeys()).publicKeyJwk,
+    );
+    const inlinePending = postRequest(stack, inlineBody);
+    await waitForMessages(stack.telegram, 2);
+    stack.telegram.pressButton(`ap:${inlineBody.request_id}:approve_permanent`, OWNER);
+    const inlineDeadline = Date.now() + 3_000;
+    while (stack.telegram.answeredCallbacks.filter((answer) => answer.text === "未知操作").length < 2) {
+      if (Date.now() > inlineDeadline) throw new Error("forged permanent callback on an inline card was not rejected");
+      await Bun.sleep(20);
+    }
+    stack.telegram.pressButton(`ap:${inlineBody.request_id}:deny`, OWNER);
+    const inlineResult = await inlinePending;
+    expect(inlineResult.status).toBe(200);
+    expect(inlineResult.body).toEqual({ approved: false, denied_reason: "denied" });
+    expect(stack.grants.listAliveGrants()).toHaveLength(0);
+  }, 20_000);});
 
   test("a parked long poll answers with a byte immediately, not after a heartbeat", async () => {
     const stack = await startStack();

@@ -15,6 +15,8 @@ import {
   renderEntryPage,
 } from "./entry.ts";
 import type { ClientRegistry } from "./clients.ts";
+import { GRANT_PAGE_PATH, type GrantPageHandler } from "./grant_page.ts";
+import { MAX_BODY_BYTES, readBodyLimited, readFormBodyLimited } from "./http_body.ts";
 import { RequestBroker, RequestError } from "./requests.ts";
 import type { Vault } from "./vault.ts";
 import { WriteBroker, WriteError } from "./writes.ts";
@@ -29,12 +31,13 @@ export type HttpDeps = {
   /** Effective approval timeout, advertised to clients so their HTTP deadline
    * can always exceed the server-side parking window. */
   approvalTimeoutMs?: number;
+  /** Built in main.ts; when absent the /repo-grants route is a plain 404. */
+  grantPage?: GrantPageHandler;
   log?: (message: string) => void;
 };
 
 export const APPROVAL_TIMEOUT_HEADER = "X-Secretary-Approval-Timeout";
 
-const MAX_BODY_BYTES = 256 * 1024;
 /** Long-poll heartbeat: harmless leading whitespace before the JSON body keeps
  * intermediaries from killing an idle-looking connection during a 300 s approval. */
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -62,35 +65,6 @@ function json(status: number, value: unknown, closeConnection = false): Response
  * request.
  */
 const closeAfterUnreadBody = true;
-
-/** Read the request body, throwing as soon as the byte count passes maxBytes. */
-async function readBodyLimited(request: Request, maxBytes: number): Promise<string> {
-  if (!request.body) return "";
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new Error("body too large");
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(bytes);
-}
 
 function bearerToken(request: Request): string | null {
   const header = request.headers.get("Authorization") ?? "";
@@ -195,16 +169,6 @@ async function readJsonBody(request: Request): Promise<BodyOutcome> {
   }
 }
 
-async function readEntryFormLimited(request: Request): Promise<FormData> {
-  const lengthHeader = Number(request.headers.get("content-length") ?? 0);
-  if (lengthHeader > MAX_BODY_BYTES) throw new Error("body too large");
-
-  const text = await readBodyLimited(request, MAX_BODY_BYTES);
-  const contentType = request.headers.get("content-type");
-  const headers = contentType ? { "Content-Type": contentType } : undefined;
-  return new Response(text, { headers }).formData();
-}
-
 function html(status: number, body: string, closeConnection = false): Response {
   return new Response(body, {
     status,
@@ -236,7 +200,7 @@ async function handleEntry(
 
   let form: FormData;
   try {
-    form = await readEntryFormLimited(request);
+    form = await readFormBodyLimited(request);
   } catch {
     // The body was refused mid-upload, so the connection must not be reused.
     return html(400, renderEntryPage(found, "表单读取失败，请重试。"), closeAfterUnreadBody);
@@ -281,6 +245,13 @@ export function startHttpServer(deps: HttpDeps) {
 
       if (url.pathname.startsWith(ENTRY_PATH_PREFIX)) {
         return handleEntry(url, request, deps.writes, log);
+      }
+
+      // The Repo Grants page uses its own fixed-token auth (ADR-0011), so it
+      // is matched before the bearer gate exactly like the Entry Form.
+      if (url.pathname === GRANT_PAGE_PATH || url.pathname === `${GRANT_PAGE_PATH}/`) {
+        if (!deps.grantPage) return json(404, { error: "not found" });
+        return deps.grantPage.handle(request, url);
       }
 
       const token = bearerToken(request);
