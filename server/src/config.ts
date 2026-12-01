@@ -26,6 +26,22 @@ export type BrokerConfig = {
    * (ADR-0004), so this window is the main thing bounding a leaked one. */
   approval_cards: number;
   entry_ttl_s: number;
+  /**
+   * Fixed token that unlocks the Owner's Repo Grants page. Empty disables the
+   * page entirely (404) — the safest default. Supports the `_FILE` convention.
+   * At least 32 characters (`openssl rand -hex 32`).
+   *
+   * Online guessing is soft-limited: ten failed authentications in a minute
+   * put new logins on 429 until the window slides. An existing session cookie
+   * bypasses the limiter, so an attacker can briefly block a new login — never
+   * the Owner's open page.
+   */
+  grant_page_token: string;
+  /**
+   * External base URL used to link the Repo Grants page from `/grants`
+   * (e.g. `https://infra.tailaa7c2.ts.net:8787`). Empty means no link is sent.
+   */
+  public_base_url: string;
   sync_max_age_s: number;
   db_path: string;
   listen_addr: { hostname: string; port: number };
@@ -42,6 +58,8 @@ export const MAX_APPROVAL_TIMEOUT_S = 3600;
 export const DEFAULT_APPROVAL_CARDS = 5;
 export const MAX_APPROVAL_CARDS = 20;
 export const DEFAULT_SYNC_MAX_AGE_S = 60;
+/** A fixed page token is a password; below this it is guessable. */
+export const MIN_GRANT_PAGE_TOKEN_LENGTH = 32;
 // The Owner routinely follows an Item's How-to-get to a console, generates the
 // credential, and only then fills the form (ADR-0007).
 export const DEFAULT_ENTRY_TTL_S = 1800;
@@ -140,6 +158,35 @@ export function parseVaultPlacement(
   return { organization_id: organizationId, collection_id: collectionId };
 }
 
+/**
+ * The Broker's Own external base URL, used only to build links the Owner
+ * receives (`/grants` → Repo Grants page). Empty means "not configured": the
+ * link is omitted rather than guessed. A query, fragment, credentials, or a
+ * non-http(s) scheme in a base URL would make the built link wrong or leak
+ * something, so all are refused.
+ */
+export function parsePublicBaseUrl(value: string): string {
+  const raw = String(value ?? "").trim().replace(/\/+$/, "");
+  if (!raw) return "";
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`PUBLIC_BASE_URL invalid: ${raw}`);
+  }
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.search || url.hash) {
+    throw new Error("PUBLIC_BASE_URL must be a bare http(s) origin without credentials, query, or fragment");
+  }
+  // The Repo Grants page is mounted at the root (GRANT_PAGE_PATH), so a path
+  // prefix here would produce a link the Broker never serves. Only an origin
+  // is accepted; operators who terminate TLS under a path prefix cannot use
+  // the built-in link.
+  if (url.pathname !== "/") {
+    throw new Error("PUBLIC_BASE_URL must be an origin only (scheme://host[:port]); path prefixes are not supported");
+  }
+  return url.origin;
+}
+
 export function parseVaultUrl(value: string): string {
   const raw = requireValue(value, "VAULT_URL").replace(/\/+$/, "");
   let url: URL;
@@ -157,6 +204,15 @@ export function parseVaultUrl(value: string): string {
 
 export function loadConfig(env: Env = process.env): BrokerConfig {
   const devAutoApprove = env.SECRETARY_DEV_AUTO_APPROVE === "1" && env.NODE_ENV !== "production";
+  const grantPageToken = readSecretEnv(env, "GRANT_PAGE_TOKEN");
+  // A fixed page token is a password: a short one is guessable and this page
+  // can mint permanent all-clients grants. Refuse at startup, not at use.
+  if (grantPageToken.length > 0 && grantPageToken.length < MIN_GRANT_PAGE_TOKEN_LENGTH) {
+    throw new Error(
+      `GRANT_PAGE_TOKEN must be at least ${MIN_GRANT_PAGE_TOKEN_LENGTH} characters; ` +
+      "generate one with: openssl rand -hex 32",
+    );
+  }
   const telegramBotToken = readSecretEnv(env, "TELEGRAM_BOT_TOKEN");
   const telegramChatId = (env.TELEGRAM_CHAT_ID ?? "").trim();
   const telegramAllowedUserIds = parseAllowedUserIds(env.TELEGRAM_ALLOWED_USER_IDS ?? "");
@@ -198,6 +254,8 @@ export function loadConfig(env: Env = process.env): BrokerConfig {
       60,
       MAX_ENTRY_TTL_S,
     ),
+    grant_page_token: grantPageToken,
+    public_base_url: parsePublicBaseUrl(env.PUBLIC_BASE_URL ?? ""),
     sync_max_age_s: parseBoundedInt(
       (env.SYNC_MAX_AGE_S ?? "").trim(),
       "SYNC_MAX_AGE_S",

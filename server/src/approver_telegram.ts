@@ -24,7 +24,7 @@ import type {
   WriteDecision,
   WriteNote,
 } from "./approver.ts";
-import { isSecretGrantTtl, type ApprovalTtl } from "./types.ts";
+import type { ApprovalTtl, SecretGrantTtl } from "./types.ts";
 
 // ---------------------------------------------------------------------------
 // Rendering (ported from approval_telegram.ts)
@@ -358,10 +358,19 @@ function grantEntryText(entry: GrantListEntry, number: number): string {
   const items = entry.items
     .map((item) => `${item.name}（${item.fields.join("、")}）`)
     .join("；");
+  // One Approval can leave a MIXED set of rows: one unit granted forever, a
+  // later one only for an hour. Showing "永久" alone would hide the second
+  // unit's expiry, and showing only the finite time would hide that the rest
+  // never expires — say both.
+  const ordinary = entry.permanent
+    ? entry.expires_at
+      ? `部分永久（最早有限到期 ${shortTime(entry.expires_at)}）`
+      : "永久"
+    : entry.expires_at ? shortTime(entry.expires_at) : "—（仅内联授权）";
   return [
     `#${number} ${limit(entry.repo, 100)}`,
     `  条目：${limit(items, 160)}`,
-    `  普通到期：${entry.expires_at ? shortTime(entry.expires_at) : "—（仅内联授权）"}`,
+    `  普通到期：${ordinary}`,
     ...(entry.inline_expires_at ? [`  ⚠️ 内联到期：${shortTime(entry.inline_expires_at)}`] : []),
     `  客户端：${limit(entry.client_name, 40)}`,
   ].join("\n");
@@ -375,11 +384,13 @@ function grantEntryText(entry: GrantListEntry, number: number): string {
 export function buildGrantsPage(
   entries: GrantListEntry[],
   requestedPage: number,
+  grantPageUrl?: string,
 ): { page: number; text: string; reply_markup: TelegramInlineKeyboard } {
+  const footer = grantPageUrl ? `\n\n配置页：${grantPageUrl}` : "";
   const pages = Math.max(1, Math.ceil(entries.length / GRANTS_PAGE_SIZE));
   const page = Math.min(Math.max(0, Math.floor(requestedPage) || 0), pages - 1);
   if (entries.length === 0) {
-    return { page: 0, text: "当前没有生效中的授权。", reply_markup: { inline_keyboard: [] } };
+    return { page: 0, text: `当前没有生效中的授权。${footer}`, reply_markup: { inline_keyboard: [] } };
   }
   const slice = entries.slice(page * GRANTS_PAGE_SIZE, (page + 1) * GRANTS_PAGE_SIZE);
   const rows: TelegramInlineKeyboard["inline_keyboard"] = [];
@@ -404,7 +415,7 @@ export function buildGrantsPage(
   const text = [
     `🔑 生效中的授权：${entries.length} 条（第 ${page + 1}/${pages} 页，最早到期在前）`,
     "",
-    texts.join("\n\n"),
+    texts.join("\n\n") + footer,
   ].join("\n");
   return { page, text: limit(text, TELEGRAM_MESSAGE_LIMIT), reply_markup: { inline_keyboard: rows } };
 }
@@ -417,7 +428,14 @@ export type TelegramInlineKeyboard = {
   inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
 };
 
-type ApprovalActionKey = "approve_1h" | "approve_8h" | "approve_7d" | "approve_30d" | "approve_once" | "deny";
+type ApprovalActionKey =
+  | "approve_1h"
+  | "approve_8h"
+  | "approve_7d"
+  | "approve_30d"
+  | "approve_permanent"
+  | "approve_once"
+  | "deny";
 type ApprovalAction = {
   key: ApprovalActionKey;
   label: string;
@@ -450,6 +468,9 @@ function approvalActions(inlineShell: boolean): ApprovalAction[] {
     { key: "approve_8h", label: "批准 8 小时", style: "neutral" },
     { key: "approve_7d", label: "批准 7 天", style: "neutral" },
     { key: "approve_30d", label: "批准 30 天", style: "neutral" },
+    // Ordinary cards only: it writes an ordinary Grant with no expiry, for the
+    // one Client on this card — never inline permission (ADR-0009/ADR-0011).
+    { key: "approve_permanent", label: "批准永久（不会自动过期）", style: "warning" },
     DENY_ACTION,
   ];
 }
@@ -484,11 +505,24 @@ function buttonRows(
 }
 
 export function buildApprovalKeyboard(card: ApprovalCard): TelegramInlineKeyboard {
-  // Inline labels carry their warning, which a half-width button would cut off.
-  return buttonRows(approvalActions(card.inline_shell).map((action) => ({
+  const actions = approvalActions(card.inline_shell);
+  const render = (action: ApprovalAction) => ({
     text: `${actionEmoji(action.style)} ${limit(action.label, 48)}`,
     callback_data: callbackData(`ap:${card.id}:${action.key}`),
-  })), card.inline_shell ? 1 : 2);
+  });
+  // Inline labels carry their warning, which a half-width button would cut off.
+  if (card.inline_shell) return buttonRows(actions.map(render), 1);
+  // Ordinary card: the TTL choices two-up, then one full-width row each for the
+  // two irreversible answers. 拒绝 sits ABOVE 永久 so a thumb drifting towards
+  // a refusal can only land on another refusal, never on the grant that never
+  // expires; the permanent row is last and reads as the widest commitment.
+  const finite = actions.filter((action) =>
+    action.key !== "deny" && action.key !== "approve_permanent");
+  const deny = actions.find((action) => action.key === "deny")!;
+  const permanent = actions.find((action) => action.key === "approve_permanent")!;
+  const rows = buttonRows(finite.map(render), 2).inline_keyboard;
+  rows.push([render(deny)], [render(permanent)]);
+  return { inline_keyboard: rows };
 }
 
 export function buildSightingKeyboard(card: SightingCard): TelegramInlineKeyboard {
@@ -559,6 +593,12 @@ export type TelegramApproverConfig = {
    * and an edited card is one the Owner never learns about.
    */
   approvalCards?: number;
+  /**
+   * Owner-facing URL of the Repo Grants page (PUBLIC_BASE_URL + path). Listed
+   * on /grants WITHOUT a token: the token is a deployment secret and never
+   * goes through the Approver channel.
+   */
+  grantPageUrl?: string;
 };
 
 export type TelegramApproverHooks = {
@@ -589,6 +629,7 @@ export class TelegramApprover implements Approver {
   private readonly allowedUserIds: number[];
   private readonly apiBase: string;
   private readonly approvalCards: number;
+  private readonly grantPageUrl: string | undefined;
   private readonly hooks: TelegramApproverHooks;
   private readonly fetchImpl: typeof fetch;
   private readonly log: (msg: string) => void;
@@ -615,6 +656,7 @@ export class TelegramApprover implements Approver {
     this.allowedUserIds = [...config.allowedUserIds];
     this.apiBase = (config.apiBase ?? "https://api.telegram.org").replace(/\/+$/, "");
     this.approvalCards = Math.max(1, Math.floor(config.approvalCards ?? 1));
+    this.grantPageUrl = config.grantPageUrl || undefined;
     this.hooks = hooks;
     this.fetchImpl = deps.fetchImpl ?? fetch;
     this.log = deps.log ?? ((msg) => console.log(msg));
@@ -912,7 +954,7 @@ export class TelegramApprover implements Approver {
     if (String(message.chat?.id ?? "") !== this.chatId || !this.allowedUserIds.includes(fromId)) return;
     if (!this.hooks.listGrants) return;
     try {
-      const view = buildGrantsPage(await this.hooks.listGrants(), 0);
+      const view = buildGrantsPage(await this.hooks.listGrants(), 0, this.grantPageUrl);
       await this.sendInformational({
         text: view.text,
         disable_web_page_preview: true,
@@ -961,7 +1003,7 @@ export class TelegramApprover implements Approver {
     const chatId = callback.message?.chat?.id;
     if (messageId === undefined || messageId === null || chatId === undefined || chatId === null) return;
     try {
-      const view = buildGrantsPage(await this.hooks.listGrants(), Number(pageText));
+      const view = buildGrantsPage(await this.hooks.listGrants(), Number(pageText), this.grantPageUrl);
       await this.api("editMessageText", {
         chat_id: chatId,
         message_id: messageId,
@@ -1152,6 +1194,15 @@ export class TelegramApprover implements Approver {
 
 }
 
+/**
+ * Finite TTLs a card may hand out. The two non-finite answers are special-cased
+ * in `decisionForAction`: "once" only on inline cards, "permanent" only on
+ * ordinary cards (inline permission must still expire — ADR-0009). Anything
+ * else is an unknown action: the card stays pending and the press gets a toast,
+ * never a 5xx.
+ */
+const APPROVAL_CARD_TTLS: ReadonlySet<string> = new Set(["1h", "8h", "7d", "30d"]);
+
 function decisionForAction(
   actionKey: string,
   inlineShell: boolean,
@@ -1171,7 +1222,11 @@ function decisionForAction(
   if (actionKey === "approve_once") return inlineShell ? approve("once") : null;
   if (actionKey.startsWith("approve_")) {
     const ttl = actionKey.slice("approve_".length);
-    if (isSecretGrantTtl(ttl)) return approve(ttl);
+    // "永久" exists only on ordinary cards: the store refuses a permanent
+    // inline permission, so a forged key on an inline card is refused here as
+    // an unknown action instead of reaching save() and failing the request.
+    if (ttl === "permanent") return inlineShell ? null : approve("permanent");
+    if (APPROVAL_CARD_TTLS.has(ttl)) return approve(ttl as SecretGrantTtl);
   }
   return null;
 }

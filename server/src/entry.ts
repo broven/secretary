@@ -132,7 +132,8 @@ export function renderProse(value: string): string {
     .replaceAll("\n", "<br>");
 }
 
-const STYLE = `
+/** Shared mobile-first page styling; the Repo Grants page reuses it. */
+export const STYLE = `
 :root { color-scheme: light dark; }
 body { margin:0; padding:2rem 1rem; font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
        background:#f6f6f7; color:#1b1b1f; display:flex; justify-content:center; }

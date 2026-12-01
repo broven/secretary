@@ -63,6 +63,8 @@ export type GrantListEntry = {
   expires_at?: string;
   /** Earliest live inline expiry, ISO; absent when none is live. */
   inline_expires_at?: string;
+  /** At least one ordinary permission in this entry never expires. */
+  permanent?: boolean;
 };
 
 export interface Approver extends WriteApprover {

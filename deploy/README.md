@@ -196,6 +196,57 @@ secretary exec --reason "smoke test" --item NAME password=MY_TOKEN -- some-comma
 The first `exec` sends an approval card to your Telegram; approve it and the
 command runs with `MY_TOKEN` set in its environment only.
 
+## 8. Repo Grants page (optional)
+
+The Repo Grants page is where the Owner creates **long-term** grants ahead of
+an agent's first request: repo + Item + Field, valid for 1h/8h/7d/30d or
+permanently, and applying to **all clients** at once. (An ordinary approval card
+also offers 永久, which grants ordinary permission permanently to the one Client
+on that card.) Long-term grants carry ordinary permission only — inline code
+still needs its own card (ADR-0009, ADR-0011).
+
+1. Generate a fixed token with `openssl rand -hex 32` and configure it as
+   `GRANT_PAGE_TOKEN` (plain env) or mount it as a docker secret and set
+   `GRANT_PAGE_TOKEN_FILE`. Hex keeps the value URL-safe (base64's `+` would
+   decode to a space in a query string). The Broker refuses to start with a
+   token shorter than 32 characters. With neither set, the page answers 404 —
+   that is the safe default. Failed token attempts are soft-limited
+   instance-wide (10 in a minute → 429); an existing session cookie bypasses
+   the limiter, so an attacker can at most briefly block a new login, never
+   the Owner's open page. A success does not reset the window.
+2. Set `PUBLIC_BASE_URL` to the **origin** agents and the Owner actually use
+   (e.g. `https://infra.tailaa7c2.ts.net:8787`). It is used **only** to link
+   `/repo-grants` from the Telegram `/grants` listing; no token is appended,
+   and a path prefix is rejected (the page is mounted at the root).
+3. Restart the broker, then open
+   `https://<broker>/repo-grants?token=<token>` once. The page exchanges the
+   token for an HttpOnly cookie and strips it from the URL.
+4. Add a grant: choose a repo (the picker offers repos the broker has seen,
+   and accepts a hand-typed normalized identity such as
+   `github.com/owner/repo`), an Item from the vault catalog, the `password` or
+   `username` Field, and a validity. The confirmation screen repeats the risk:
+   **a Repo is client-reported and can be forged**, so long-term grants are
+   appropriate only for low-risk Items. Add and remove each send a silent
+   Telegram record.
+5. Agents use it with a *non-inline* command from that repo:
+   `secretary exec --reason "..." --item NAME password=TOKEN -- some-command`.
+   Inline code (`sh -c '…'`) is deliberately not covered. `/grants` lists the
+   long-term grant (marked 永久 / 所有客户端) and can revoke it; deleting it on
+   the page brings the next request back to approval.
+
+### Upgrading or rolling back the Broker
+
+Long-term grants store `expires_at = 0` for "permanent". A Broker older than
+this change treats 0 as an expired timestamp, and its periodic sweep deletes
+those rows — fail-closed (the next use asks for approval), but the long-term
+grants are gone. Therefore:
+
+- **Never run old and new Broker instances against the same database**,
+  including a blue/green cutover. There is exactly one Broker.
+- **Before rolling back, delete the long-term grants on the Repo Grants page**
+  (or in `/grants`) as the release runbook says. After the rollback they
+  cannot be recovered; recreate them once the new Broker is back.
+
 ## Security notes
 
 - **Fail closed**: no decision within the timeout (default 300 s), or any
@@ -218,6 +269,12 @@ command runs with `MY_TOKEN` set in its environment only.
   vault change, so neither an already-pending read nor one that resolves during
   the mutation can issue a late Grant. Restoring an Item from trash does not
   restore its Grants.
+- **The Repo Grants page is a long-lived settings surface.** Its fixed token
+  is a deployment secret, not a one-time capability like the Entry Form link.
+  It is never appended to the `/grants` link. If it leaks, an attacker can add
+  or remove long-term grants; rotate the token and restart. Long-term grants
+  are ordinary-only and individually revocable, and "all clients" still means
+  authenticated Clients.
 - **Secrets as files**: every secret env accepts a `_FILE` variant; the
   docker-secrets wiring in the compose file is the documented default. Plain
   env works but leaks more easily (inspect, logs). Setting both a variable

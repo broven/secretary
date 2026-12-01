@@ -50,11 +50,12 @@ reason. A Request either hits Grants (fast path) or becomes an Approval.
 ## Approval
 
 An Owner decision on a Request, delivered through an Approver channel. Approving
-carries a TTL choice (1h / 8h / 7d / 30d) and creates Grants; rejecting fails the
-Request. No decision within the window fails closed — but the window belongs to
-the Broker, not to whoever is waiting: the Client stops waiting long before it
-closes (ADR-0006). On a Write Request there
-is no TTL to choose — approving it changes the vault once and grants nothing.
+carries a TTL choice (1h / 8h / 7d / 30d on any card, or 永久 on an ordinary
+one) and creates Grants; rejecting fails the Request. No decision within the
+window fails closed — but the window belongs to the Broker, not to whoever is
+waiting: the Client stops waiting long before it closes (ADR-0006). On a Write
+Request there is no TTL to choose — approving it changes the vault once and
+grants nothing.
 
 ## Approval card
 
@@ -92,6 +93,18 @@ an ordinary command is covered by either; inline code only by the inline one.
 Neither approval path moves the other's expiry, and the Owner can withdraw the
 inline one alone. The Owner lists live Grants — one entry per Approval — with
 `/grants` in the Approver's chat (ADR-0009).
+
+A **long-term grant** is one the Owner creates ahead of time — on the Repo
+Grants page or with the admin CLI — instead of waiting for an agent to ask. It
+is written for **all clients** (`*`), and its ordinary expiry may be finite
+(1h / 8h / 7d / 30d) or **permanent** (no expiry). The 永久 button on an
+ordinary approval card also writes a permanent ordinary Grant, but for the one
+Client on that card. Inline cards never offer it, so a long-term grant never
+carries inline permission, and the never-shorten rule is unchanged (permanent
+is the longest possible expiry). It is still one (repo, Item, Field) row, so
+the ordinary Grant rules — containment matching, Sighting on first reuse,
+revocation — apply exactly as they do to any other card-minted Grant
+(ADR-0011).
 
 ## Repo
 
@@ -166,6 +179,17 @@ the capability — whoever holds it can complete that one Create, and nothing
 else. Deliberately bound to no Approver channel, so a second channel needs no
 second design. Write-only, single-use, short-lived, and it never displays a
 value already in the vault.
+
+## Repo Grants page
+
+The Owner's phone-first settings page at `/repo-grants`, where long-term Grants
+are listed by repo and added or removed. It is *not* the Entry Form: its link
+is a long-lived settings surface, so it is unlocked by a fixed
+deployment-configured token (`GRANT_PAGE_TOKEN`) rather than a one-time nonce;
+the token is exchanged for an HttpOnly cookie and never appears in the
+`/grants` link. Adding is two-step and carries the warning that a Repo is
+client-reported and forgeable; every add and remove sends a silent Approver
+record (ADR-0011).
 
 ## Description
 

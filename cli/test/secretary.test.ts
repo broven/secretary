@@ -396,6 +396,31 @@ describe("self-contained secretary client", () => {
     ], context.deps)).toBe(7);
   });
 
+  test("accepts a permanent grant (ttl permanent + 0 sentinel) and reports 永久", async () => {
+    const context = makeDeps({
+      resultExtras: { ttl: "permanent", expires_at: 0, grant_reused: true },
+    });
+    expect(await main([
+      "--cwd", "/linked/repo", "exec", "--reason", "给 CI 补一个 release tag",
+      "--item", "Example API", "password=EXAMPLE_TOKEN", "--", "tool",
+    ], context.deps)).toBe(7);
+    expect(context.stderr.join("\n")).toContain("命中已有授权");
+    expect(context.stderr.join("\n")).toContain("到期：永久");
+    expect(JSON.stringify(context.requests)).not.toContain("\"expires_at\":0");
+  });
+
+  test("refuses a permanent ttl that does not carry the 0 sentinel", async () => {
+    const context = makeDeps({
+      resultExtras: { ttl: "permanent", expires_at: "2030-01-01T01:00:00.000Z" },
+    });
+    expect(await main([
+      "--cwd", "/linked/repo", "exec", "--reason", "给 CI 补一个 release tag",
+      "--item", "Example API", "password=EXAMPLE_TOKEN", "--", "tool",
+    ], context.deps)).toBe(1);
+    expect(context.stderr.join("\n")).toContain("永久授权无效");
+    expect(context.spawns).toHaveLength(0);
+  });
+
   test("approves several distinct items in one exec and injects every env", async () => {
     const context = makeDeps();
     expect(await main([

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { loadConfig, parseAllowedUserIds, parseListenAddr, readSecretEnv } from "../src/config.ts";
+import { loadConfig, parseAllowedUserIds, parseListenAddr, parsePublicBaseUrl, readSecretEnv } from "../src/config.ts";
 
 const BASE_ENV = {
   VAULT_URL: "https://vault.example.com",
@@ -103,6 +103,29 @@ describe("loadConfig", () => {
       SECRETARY_DEV_AUTO_APPROVE: "1",
       NODE_ENV: "production",
     })).toThrow("TELEGRAM_BOT_TOKEN");
+  });
+
+  test("the Repo Grants page is off by default and its public base URL is validated", () => {
+    const base = loadConfig(BASE_ENV);
+    expect(base.grant_page_token).toBe("");
+    expect(base.public_base_url).toBe("");
+
+    // Secrets keep their whitespace verbatim, exactly like the other _FILE envs.
+    const longToken = "0123456789abcdef0123456789abcdef";
+    expect(loadConfig({ ...BASE_ENV, GRANT_PAGE_TOKEN: ` ${longToken} ` }).grant_page_token)
+      .toBe(` ${longToken} `);
+    // A short fixed token is a guessable password; fail fast with the fix.
+    expect(() => loadConfig({ ...BASE_ENV, GRANT_PAGE_TOKEN: "short" }))
+      .toThrow("openssl rand -hex 32");
+
+    // The page is mounted at the root, so only an origin can be linked.
+    expect(parsePublicBaseUrl("https://infra.tailaa7c2.ts.net:8787/")).toBe("https://infra.tailaa7c2.ts.net:8787");
+    expect(parsePublicBaseUrl("  ")).toBe("");
+    expect(() => parsePublicBaseUrl("http://127.0.0.1:8787/base/")).toThrow("origin only");
+    expect(() => parsePublicBaseUrl("ftp://x")).toThrow("PUBLIC_BASE_URL");
+    expect(() => parsePublicBaseUrl("https://u:p@x.example")).toThrow("PUBLIC_BASE_URL");
+    expect(() => parsePublicBaseUrl("https://x.example/?q=1")).toThrow("PUBLIC_BASE_URL");
+    expect(() => parsePublicBaseUrl("not a url")).toThrow("PUBLIC_BASE_URL");
   });
 
   test("vault url must be bare http(s)", () => {

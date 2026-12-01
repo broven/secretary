@@ -103,7 +103,8 @@ export type ApprovalResult = {
   denied_reason?: "denied" | "timeout";
   ttl?: string;
   credential_envelope?: CredentialEnvelope;
-  expires_at?: string;
+  /** ISO timestamp, or the `0` sentinel when the covering Grant is permanent. */
+  expires_at?: string | number;
   lease_id?: string;
   grant_reused?: boolean;
 };
@@ -1075,10 +1076,18 @@ async function validateApprovalResult(
     Object.values(credentials).some((value) => typeof value !== "string" || value.length === 0 || value.length > 65_536)) {
     throw new Error("secretary 未返回本次申请的完整凭证");
   }
-  const expiry = Date.parse(result.expires_at || "");
-  // 最长档位是 30 天；多给 10 分钟容忍时钟偏移。
-  if (!Number.isFinite(expiry) || expiry <= now || expiry > now + 30 * 24 * 60 * 60 * 1000 + 10 * 60 * 1000 || !result.lease_id) {
-    throw new Error("secretary 返回的授权有效期无效");
+  // Permanent is exactly the 0 sentinel; it is never a timestamp. Finite
+  // TTLs keep the old >0 / <=30 days + 10 min clock-skew envelope.
+  if (result.ttl === "permanent") {
+    if (result.expires_at !== 0 || !result.lease_id) {
+      throw new Error("secretary 返回的永久授权无效");
+    }
+  } else {
+    const expiry = typeof result.expires_at === "string" ? Date.parse(result.expires_at) : NaN;
+    // 最长档位是 30 天；多给 10 分钟容忍时钟偏移。
+    if (!Number.isFinite(expiry) || expiry <= now || expiry > now + 30 * 24 * 60 * 60 * 1000 + 10 * 60 * 1000 || !result.lease_id) {
+      throw new Error("secretary 返回的授权有效期无效");
+    }
   }
   return { ...result, credentials };
 }
@@ -1454,9 +1463,11 @@ export async function main(args: string[], deps: ClientDeps = defaultDeps): Prom
     );
     // Say which path this was: an agent that never sees the difference cannot
     // learn that "no Telegram card appeared" is a normal, common outcome.
+    // A permanent Grant has no date to show; say so instead of printing "0".
+    const validUntil = approved.ttl === "permanent" ? "永久" : approved.expires_at;
     deps.stderr(approved.grant_reused
-      ? `本次命中已有授权，未打扰 Owner（到期：${approved.expires_at}）。\n`
-      : `本次经 Owner 审批通过，授权有效期至 ${approved.expires_at}。\n`);
+      ? `本次命中已有授权，未打扰 Owner（到期：${validUntil}）。\n`
+      : `本次经 Owner 审批通过，授权有效期至 ${validUntil}。\n`);
     return await deps.spawn(
       invocation.command,
       canonicalCwd,

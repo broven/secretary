@@ -6,9 +6,10 @@ Terminology: see [CONTEXT.md](./CONTEXT.md). Key decisions with their trade-offs
 ## Goal
 
 A publishable, self-hostable solution for letting code agents use Bitwarden /
-Vaultwarden secrets safely: every use is either covered by a time-limited Grant or
-approved by the Owner from Telegram, and the agent only ever sees the secrets as
-environment variables of the child process it asked to run.
+Vaultwarden secrets safely: every use is either covered by a Grant (finite by
+default, permanent only when explicitly granted) or approved by the Owner from
+Telegram, and the agent only ever sees the secrets as environment variables of
+the child process it asked to run.
 
 Non-goals: multi-owner / team approval flows, secret storage of its own (the vault
 stays the source of truth), Windows support for the CLI (macOS/Linux first).
@@ -60,10 +61,10 @@ stays the source of truth), Windows support for the CLI (macOS/Linux first).
    connection. Inline shell counts only a Grant's inline expiry; an ordinary
    command counts either. First-seen argv additionally fires a silent Sighting
    notification with a revoke button.
-4. **Approval path**: broker sends the Telegram card (approve 1h/8h/7d/30d, reject),
-   parks the request in memory, and resolves it when the button callback arrives
-   via getUpdates. First decision wins; the window (`APPROVAL_TIMEOUT_S`,
-   default 1500 s) fails closed. The window is split into `APPROVAL_CARDS`
+4. **Approval path**: broker sends the Telegram card (approve 1h/8h/7d/30d, or
+   永久 for that one client, reject), parks the request in memory, and resolves
+   it when the button callback arrives via getUpdates. First decision wins; the
+   window (`APPROVAL_TIMEOUT_S`, default 1500 s) fails closed. The window is split into `APPROVAL_CARDS`
    (default 5) cards: each replaces the one before it by delete-then-send, since
    an edited message produces no push notification. The CLI does **not** wait
    that long — it gives up after ~100 s and tells its caller to re-run, because
@@ -142,14 +143,23 @@ Ported unchanged from the predecessor:
 - **Environment scrubbing**: the CLI wrapper starts from `env -i`, passes an
   allowlist, restores the caller's `PATH` for the child; reserved env prefixes are
   rejected as aliases.
-- **Grant model**: containment matching, TTLs of 1h/8h/7d/30d, `GREATEST` semantics on
-  extension, no command in the key (Sightings cover that, non-blocking).
+- **Grant model**: containment matching, TTLs of 1h/8h/7d/30d from approval
+  cards, or permanent (for the one Client on an ordinary card, or for all
+  clients from the Owner's page/admin CLI), `GREATEST` semantics on extension,
+  no command in the key (Sightings cover that, non-blocking). A long-term grant
+  may also be scoped to all clients (`client_id = "*"`), but it is still one
+  (repo, Item, Field) row and never carries inline permission (ADR-0011).
 - **Inline shell**: never covered by an ordinary Grant. Its card offers "this run
   only" first; its TTL buttons grant a separate, separately revocable inline
   expiry and say on their face that it covers any inline code in the repo
   (ADR-0009).
 - **Owner overview**: `/grants` in the Approver chat lists live Grants per
-  Approval with one-tap revoke (all, or only the inline permission).
+  Approval (and long-term grants, marked 永久 / 所有客户端) with one-tap revoke
+  (all, or only the inline permission), and links the Repo Grants page without
+  its token. `/repo-grants` itself is the phone-first add/remove surface for
+  long-term grants, unlocked by the deployment's `GRANT_PAGE_TOKEN` (at least
+  32 characters; failed attempts rate-limited per IP); with no token
+  configured it is a 404.
 - **Only asks ring**: an Approver message rings the Owner's phone only when a tap
   is needed before something can proceed (approval and write-approval cards).
   Every informational message — Sightings, write records, give-up notices, the
@@ -178,7 +188,8 @@ Location-agnostic: no inbound port is required for approvals (Telegram is
 outbound long-polling); only the CLI API needs to be reachable by agent machines,
 however the operator chooses to expose it.
 
-One port serves everything, including the Entry Form at `/entry/<nonce>`. That form
+One port serves everything, including the Entry Form at `/entry/<nonce>` and
+the Repo Grants page at `/repo-grants` (fixed token, not an Entry Form nonce). That form
 accepts a plaintext value over the transport alone (ADR-0004), so the broker must be
 reached over a path trusted end to end — a tailnet, a VPN, or TLS terminated by the
 broker's own ingress — and **not** through a TLS-terminating tunnel or reverse proxy
