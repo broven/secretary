@@ -147,7 +147,7 @@ function keyboardButtons(index: number): Array<{ text: string; callback_data: st
   return (fake.sentMessages[index].reply_markup?.inline_keyboard ?? []).flat();
 }
 
-test("renders the approval card with escaped command, item name, and 5 buttons", async () => {
+test("renders the approval card with escaped command, item name, and 6 buttons", async () => {
   const card = makeCard();
   const decision = approver.requestApproval(card, 5000);
   await waitFor(() => fake.sentMessages.length === 1);
@@ -160,18 +160,62 @@ test("renders the approval card with escaped command, item name, and 5 buttons",
   expect(message.text).toContain("password → REGISTRY_TOKEN");
 
   const buttons = keyboardButtons(0);
-  expect(buttons.length).toBe(5);
+  expect(buttons.length).toBe(6);
   expect(buttons.map((button) => button.callback_data)).toEqual([
     `ap:${card.id}:approve_1h`,
     `ap:${card.id}:approve_8h`,
     `ap:${card.id}:approve_7d`,
     `ap:${card.id}:approve_30d`,
     `ap:${card.id}:deny`,
+    `ap:${card.id}:approve_permanent`,
   ]);
   expect(buttons.map((button) => button.text).join(" ")).toContain("批准 1 小时");
+  expect(buttons[5].text).toContain("永久");
+
+  // Touch layout: TTLs two-up, then 拒绝 full-width ABOVE 永久, so a thumb
+  // drifting towards the refusal can never land on the never-expiring grant.
+  const rows = fake.sentMessages[0].reply_markup!.inline_keyboard;
+  expect(rows.map((row) => row.length)).toEqual([2, 2, 1, 1]);
+  expect(rows[2][0].callback_data).toBe(`ap:${card.id}:deny`);
+  expect(rows[3][0].callback_data).toBe(`ap:${card.id}:approve_permanent`);
+  for (const button of buttons) {
+    expect(new TextEncoder().encode(button.callback_data).length).toBeLessThanOrEqual(64);
+  }
 
   fake.pressButton(`ap:${card.id}:deny`, ALLOWED_USER);
   await decision;
+});
+
+test("approve_permanent on an ordinary card resolves approved with ttl permanent", async () => {
+  const card = makeCard();
+  const decision = approver.requestApproval(card, 5000);
+  await waitFor(() => fake.sentMessages.length === 1);
+
+  fake.pressButton(`ap:${card.id}:approve_permanent`, ALLOWED_USER);
+  await expect(decision).resolves.toMatchObject({
+    approved: true,
+    ttl: "permanent",
+    decided_by: String(ALLOWED_USER),
+  });
+});
+
+test("a forged approve_permanent on an inline card is refused and leaves it pending", async () => {
+  // Inline permission must still expire (ADR-0009): the inline card has no such
+  // button, and a forged callback is refused instead of reaching save(), which
+  // would reject the permanent inline permission with a 5xx.
+  const card = makeCard({ inline_shell: true, command: 'sh -c "echo hi"' });
+  const decision = approver.requestApproval(card, 5000);
+  await waitFor(() => fake.sentMessages.length === 1);
+
+  const callbacks = keyboardButtons(0).map((button) => button.callback_data);
+  expect(callbacks).not.toContain(`ap:${card.id}:approve_permanent`);
+
+  fake.pressButton(`ap:${card.id}:approve_permanent`, ALLOWED_USER);
+  await waitFor(() => fake.answeredCallbacks.length === 1);
+  expect(fake.answeredCallbacks[0].text).toBe("未知操作");
+
+  fake.pressButton(`ap:${card.id}:deny`, ALLOWED_USER);
+  await expect(decision).resolves.toEqual({ approved: false, reason: "denied" });
 });
 
 test("inline shell card keeps approve_once first and offers TTLs that state their scope", async () => {

@@ -11,7 +11,7 @@ the child process's environment.
 ```
 code agent ──> secretary CLI ──HTTPS──> secretary broker ──> Bitwarden / Vaultwarden
                                               │
-                                              └──> Telegram (1h / 8h / 7d / 30d / reject)
+                                              └──> Telegram (1h / 8h / 7d / 30d / 永久 / reject)
 ```
 
 ```sh
@@ -33,8 +33,8 @@ time-limited grants**:
   Grant or goes to the Owner's phone. No decision within the timeout →
   fail closed.
 - **Grants are narrow and expire.** Keyed by (caller, client, repo, item,
-  field) with TTLs of 1h / 8h / 7d / 30d. The same secret in a different repo needs
-  its own approval.
+  field) with TTLs of 1h / 8h / 7d / 30d, or permanently for that one client.
+  The same secret in a different repo needs its own approval.
 - **Inline code earns trust only on its own terms.** `sh -c`, `python -c`,
   `node -e` (and their combined-flag and `env`-wrapped variants) are never
   covered by an ordinary Grant. The card offers "this run only" first; its

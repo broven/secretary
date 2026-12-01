@@ -9,9 +9,10 @@ export type { SecretField };
 /**
  * Grant TTL choices; "once" is the inline-shell-only "this run, no grant" pass.
  *
- * "permanent" is not an approval-card choice (that is a separate ticket): it is
- * only written by the Owner's Repo Grants page and by the admin CLI, and it
- * stores the sentinel `expires_at = 0` instead of a timestamp.
+ * "permanent" stores the sentinel `expires_at = 0` instead of a timestamp. It
+ * is written by the Owner's Repo Grants page, by the admin CLI, and — for one
+ * Client's ordinary permission only — by the "永久" button on an ordinary
+ * approval card; inline cards never offer it (ADR-0009, ADR-0011).
  */
 export type SecretGrantTtl = "1h" | "8h" | "7d" | "30d" | "permanent";
 export type ApprovalTtl = SecretGrantTtl | "once";

@@ -60,10 +60,10 @@ stays the source of truth), Windows support for the CLI (macOS/Linux first).
    connection. Inline shell counts only a Grant's inline expiry; an ordinary
    command counts either. First-seen argv additionally fires a silent Sighting
    notification with a revoke button.
-4. **Approval path**: broker sends the Telegram card (approve 1h/8h/7d/30d, reject),
-   parks the request in memory, and resolves it when the button callback arrives
-   via getUpdates. First decision wins; the window (`APPROVAL_TIMEOUT_S`,
-   default 1500 s) fails closed. The window is split into `APPROVAL_CARDS`
+4. **Approval path**: broker sends the Telegram card (approve 1h/8h/7d/30d, or
+   永久 for that one client, reject), parks the request in memory, and resolves
+   it when the button callback arrives via getUpdates. First decision wins; the
+   window (`APPROVAL_TIMEOUT_S`, default 1500 s) fails closed. The window is split into `APPROVAL_CARDS`
    (default 5) cards: each replaces the one before it by delete-then-send, since
    an edited message produces no push notification. The CLI does **not** wait
    that long — it gives up after ~100 s and tells its caller to re-run, because
@@ -143,11 +143,11 @@ Ported unchanged from the predecessor:
   allowlist, restores the caller's `PATH` for the child; reserved env prefixes are
   rejected as aliases.
 - **Grant model**: containment matching, TTLs of 1h/8h/7d/30d from approval
-  cards (plus permanent for Owner-created long-term grants), `GREATEST`
-  semantics on extension, no command in the key (Sightings cover that,
-  non-blocking). A long-term grant may also be scoped to all clients
-  (`client_id = "*"`), but it is still one (repo, Item, Field) row and never
-  carries inline permission (ADR-0011).
+  cards, or permanent (for the one Client on an ordinary card, or for all
+  clients from the Owner's page/admin CLI), `GREATEST` semantics on extension,
+  no command in the key (Sightings cover that, non-blocking). A long-term grant
+  may also be scoped to all clients (`client_id = "*"`), but it is still one
+  (repo, Item, Field) row and never carries inline permission (ADR-0011).
 - **Inline shell**: never covered by an ordinary Grant. Its card offers "this run
   only" first; its TTL buttons grant a separate, separately revocable inline
   expiry and say on their face that it covers any inline code in the repo

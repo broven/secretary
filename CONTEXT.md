@@ -50,11 +50,12 @@ reason. A Request either hits Grants (fast path) or becomes an Approval.
 ## Approval
 
 An Owner decision on a Request, delivered through an Approver channel. Approving
-carries a TTL choice (1h / 8h / 7d / 30d) and creates Grants; rejecting fails the
-Request. No decision within the window fails closed — but the window belongs to
-the Broker, not to whoever is waiting: the Client stops waiting long before it
-closes (ADR-0006). On a Write Request there
-is no TTL to choose — approving it changes the vault once and grants nothing.
+carries a TTL choice (1h / 8h / 7d / 30d on any card, or 永久 on an ordinary
+one) and creates Grants; rejecting fails the Request. No decision within the
+window fails closed — but the window belongs to the Broker, not to whoever is
+waiting: the Client stops waiting long before it closes (ADR-0006). On a Write
+Request there is no TTL to choose — approving it changes the vault once and
+grants nothing.
 
 ## Approval card
 
@@ -93,13 +94,15 @@ Neither approval path moves the other's expiry, and the Owner can withdraw the
 inline one alone. The Owner lists live Grants — one entry per Approval — with
 `/grants` in the Approver's chat (ADR-0009).
 
-A Grant minted from the Repo Grants page is a **long-term grant**: its ordinary
-expiry may be **permanent** (no expiry), and its client dimension may be
-**all clients** (`*`) instead of one Client. It never carries inline
-permission, and the never-shorten rule is unchanged (permanent is the longest
-possible expiry). It is still one (repo, Item, Field) row, so the ordinary
-Grant rules — containment matching, Sighting on first reuse, revocation —
-apply exactly as they do to a card-minted Grant (ADR-0011).
+A Grant with a **permanent** ordinary expiry (no expiry) is a **long-term
+grant**. The Repo Grants page and the admin CLI mint them for **all clients**
+(`*`); the 永久 button on an ordinary approval card mints one for the one Client
+on that card. Inline cards never offer it, so a long-term grant never carries
+inline permission, and the never-shorten rule is unchanged (permanent is the
+longest possible expiry). It is still one (repo, Item, Field) row, so the
+ordinary Grant rules — containment matching, Sighting on first reuse,
+revocation — apply exactly as they do to any other card-minted Grant
+(ADR-0011).
 
 ## Repo
 

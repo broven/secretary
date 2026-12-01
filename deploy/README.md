@@ -200,9 +200,10 @@ command runs with `MY_TOKEN` set in its environment only.
 
 The Repo Grants page is where the Owner creates **long-term** grants ahead of
 an agent's first request: repo + Item + Field, valid for 1h/8h/7d/30d or
-permanently, and applying to **all clients** at once. Long-term grants carry
-ordinary permission only — inline code still needs its own card (ADR-0009,
-ADR-0011).
+permanently, and applying to **all clients** at once. (An ordinary approval card
+also offers 永久, which grants ordinary permission permanently to the one Client
+on that card.) Long-term grants carry ordinary permission only — inline code
+still needs its own card (ADR-0009, ADR-0011).
 
 1. Generate a fixed token with `openssl rand -hex 32` and configure it as
    `GRANT_PAGE_TOKEN` (plain env) or mount it as a docker secret and set

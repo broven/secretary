@@ -422,7 +422,14 @@ export type TelegramInlineKeyboard = {
   inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
 };
 
-type ApprovalActionKey = "approve_1h" | "approve_8h" | "approve_7d" | "approve_30d" | "approve_once" | "deny";
+type ApprovalActionKey =
+  | "approve_1h"
+  | "approve_8h"
+  | "approve_7d"
+  | "approve_30d"
+  | "approve_permanent"
+  | "approve_once"
+  | "deny";
 type ApprovalAction = {
   key: ApprovalActionKey;
   label: string;
@@ -455,6 +462,9 @@ function approvalActions(inlineShell: boolean): ApprovalAction[] {
     { key: "approve_8h", label: "批准 8 小时", style: "neutral" },
     { key: "approve_7d", label: "批准 7 天", style: "neutral" },
     { key: "approve_30d", label: "批准 30 天", style: "neutral" },
+    // Ordinary cards only: it writes an ordinary Grant with no expiry, for the
+    // one Client on this card — never inline permission (ADR-0009/ADR-0011).
+    { key: "approve_permanent", label: "批准永久（不会自动过期）", style: "warning" },
     DENY_ACTION,
   ];
 }
@@ -489,11 +499,24 @@ function buttonRows(
 }
 
 export function buildApprovalKeyboard(card: ApprovalCard): TelegramInlineKeyboard {
-  // Inline labels carry their warning, which a half-width button would cut off.
-  return buttonRows(approvalActions(card.inline_shell).map((action) => ({
+  const actions = approvalActions(card.inline_shell);
+  const render = (action: ApprovalAction) => ({
     text: `${actionEmoji(action.style)} ${limit(action.label, 48)}`,
     callback_data: callbackData(`ap:${card.id}:${action.key}`),
-  })), card.inline_shell ? 1 : 2);
+  });
+  // Inline labels carry their warning, which a half-width button would cut off.
+  if (card.inline_shell) return buttonRows(actions.map(render), 1);
+  // Ordinary card: the TTL choices two-up, then one full-width row each for the
+  // two irreversible answers. 拒绝 sits ABOVE 永久 so a thumb drifting towards
+  // a refusal can only land on another refusal, never on the grant that never
+  // expires; the permanent row is last and reads as the widest commitment.
+  const finite = actions.filter((action) =>
+    action.key !== "deny" && action.key !== "approve_permanent");
+  const deny = actions.find((action) => action.key === "deny")!;
+  const permanent = actions.find((action) => action.key === "approve_permanent")!;
+  const rows = buttonRows(finite.map(render), 2).inline_keyboard;
+  rows.push([render(deny)], [render(permanent)]);
+  return { inline_keyboard: rows };
 }
 
 export function buildSightingKeyboard(card: SightingCard): TelegramInlineKeyboard {
@@ -1166,10 +1189,11 @@ export class TelegramApprover implements Approver {
 }
 
 /**
- * TTLs an approval card may hand out in this slice. "permanent" is
- * deliberately absent: long-term/permanent grants are written only by the
- * Repo Grants page and the admin CLI (ADR-0011). A card for a permanent TTL
- * is a separate change and must add its own button and tests.
+ * Finite TTLs a card may hand out. The two non-finite answers are special-cased
+ * in `decisionForAction`: "once" only on inline cards, "permanent" only on
+ * ordinary cards (inline permission must still expire — ADR-0009). Anything
+ * else is an unknown action: the card stays pending and the press gets a toast,
+ * never a 5xx.
  */
 const APPROVAL_CARD_TTLS: ReadonlySet<string> = new Set(["1h", "8h", "7d", "30d"]);
 
@@ -1192,8 +1216,10 @@ function decisionForAction(
   if (actionKey === "approve_once") return inlineShell ? approve("once") : null;
   if (actionKey.startsWith("approve_")) {
     const ttl = actionKey.slice("approve_".length);
-    // A forged approve_permanent is an unknown action, not a 5xx: reject it
-    // before it can ever reach the store.
+    // "永久" exists only on ordinary cards: the store refuses a permanent
+    // inline permission, so a forged key on an inline card is refused here as
+    // an unknown action instead of reaching save() and failing the request.
+    if (ttl === "permanent") return inlineShell ? null : approve("permanent");
     if (APPROVAL_CARD_TTLS.has(ttl)) return approve(ttl as SecretGrantTtl);
   }
   return null;

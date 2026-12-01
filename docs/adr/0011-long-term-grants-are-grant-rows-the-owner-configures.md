@@ -12,10 +12,10 @@ Two consequences became the problem:
 
 - **Unattended work stalls at first use.** The Owner can only approve after the
   agent asks, so a run at night still waits for a phone.
-- **The model cannot say "always" or "everywhere".** 30 days is the longest
-  commitment a card can express, and the Grant key names one `client_id`
-  (one CLI installation), so a decision made for the control plane does not
-  cover the Mac or the box.
+- **The model cannot say "everywhere".** A card can now say "always" (#22),
+  but only to the Client that asked: the Grant key names one `client_id` (one
+  CLI installation), so a decision made for the control plane does not cover
+  the Mac or the box.
 
 The Owner needs to grant *ahead of time*: "in this repo, this Item's password
 may be used without asking me again, from any of my Clients." That is still
@@ -50,6 +50,14 @@ parallel:
 permanent TTL, and long-term rows have no inline expiry. An all-clients
 permanent grant never covers `sh -c`; ADR-0009's separate, expiring,
 card-issued inline permission is untouched.
+
+**The ordinary approval card offers 永久 too (#22).** Beside 1h / 8h / 7d / 30d
+it carries a 永久 button that calls the same `save` with `permanent`, so it
+writes exactly the row described here: ordinary permission only, for the one
+Client named on the card (never `*`). Inline cards do not show it, and an
+`approve_permanent` callback forged against an inline card is refused as an
+unknown action rather than reaching `save` — the inline permission keeps its
+own, always-finite expiry.
 
 **The Owner creates them on a page, not through an agent.** `/repo-grants` is a
 phone-first page served by the Broker:
@@ -126,8 +134,9 @@ mistakes, not a determined malicious Client.** The mitigations are:
   removes it. Backups of the SQLite file matter more.
 - `PUBLIC_BASE_URL` is required for the `/grants` link, and only for that link;
   nothing else uses it.
-- Adding a "permanent" button to approval cards is a separate decision. This
-  page and the admin CLI are the only writers of permanent rows today.
+- The 永久 button on ordinary approval cards is the third writer of permanent
+  rows (with this page and the admin CLI); it is the only one scoped to a single
+  Client. ADR-0009's objection to a standing inline permission is untouched.
 - **Do not run old and new Broker instances against one database, including a
   blue/green cutover.** A pre-ADR-0011 Broker reads `expires_at = 0` as an
   expired timestamp; its sweep deletes those rows. That is fail-closed (the
