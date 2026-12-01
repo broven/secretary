@@ -279,7 +279,11 @@ export function renderGrantPageList(input: {
 }
 
 function grantRowHtml(row: GrantRowView): string {
-  const validity = row.permanent ? "永久" : row.expires_at ? shortTime(row.expires_at) : "—";
+  // "永久" is a validity; a finite row's badge must say it is an expiry time,
+  // not leave a bare timestamp next to it.
+  const validity = row.permanent
+    ? "永久"
+    : row.expires_at ? `到期 ${shortTime(row.expires_at)}` : "—";
   return `
     <div class="row">
       <div class="body">

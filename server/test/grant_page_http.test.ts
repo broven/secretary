@@ -163,6 +163,32 @@ test("a wrong or missing token is refused; a good one becomes an HttpOnly cookie
   expect(secure.headers.get("set-cookie")).toContain("Secure");
 });
 
+test("a finite long-term row's badge says 到期, while a permanent row says 永久", async () => {
+  const { url, store } = makeStack(PAGE_TOKEN);
+  const login = await fetch(`${url}${GRANT_PAGE_PATH}?token=${PAGE_TOKEN}`, { redirect: "manual" });
+  const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0]!;
+  const [finite] = store.saveLongTerm(
+    "github.com/acme/repo",
+    [{ item_id: "11111111-aaaa-bbbb-cccc-000000000001", field: "password" }],
+    "7d",
+    store.newLongTermApprovalId(),
+    "owner",
+  );
+  store.saveLongTerm(
+    "github.com/acme/repo",
+    [{ item_id: "11111111-aaaa-bbbb-cccc-000000000001", field: "username" }],
+    "permanent",
+    store.newLongTermApprovalId(),
+    "owner",
+  );
+  const html = await (await fetch(`${url}${GRANT_PAGE_PATH}`, { headers: { Cookie: cookie } })).text();
+  const expectedExpiry = `${finite!.expires_at.slice(0, 16).replace("T", " ")} UTC`;
+  expect(html).toContain(`<span class="badge">到期 ${expectedExpiry}</span>`);
+  expect(html).toContain('<span class="badge">永久</span>');
+  // The bare timestamp must not be the whole badge any more.
+  expect(html).not.toContain(`<span class="badge">${expectedExpiry}</span>`);
+});
+
 test("add is two-step: the confirmation carries the risk warning and writes nothing", async () => {
   const { url, store, approver } = makeStack(PAGE_TOKEN);
   const login = await fetch(`${url}${GRANT_PAGE_PATH}?token=${PAGE_TOKEN}`, { redirect: "manual" });
