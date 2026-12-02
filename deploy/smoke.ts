@@ -461,6 +461,7 @@ async function main() {
     if (unlisted.stderr.includes("本次命中已有授权")) {
       throw new Error(`unlisted field must not reuse the spec grant; stderr: ${unlisted.stderr}`);
     }
+    log("  （卡片文字「来自 spec」由 server/test/integration.test.ts 的 containment 测试覆盖；auto-approver 不渲染卡片）");
     log("SMOKE PASSED: S4. an unlisted field (username) went through approval despite SECRETARY_SPEC");
 
     log("scenario S5: push the spec grant's expiry into the past; the S2 call must ask again");
