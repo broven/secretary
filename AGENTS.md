@@ -42,3 +42,7 @@ Triage uses the five canonical state labels. See `docs/agents/triage-labels.md`.
 ### Domain docs
 
 Domain documentation uses a single-context layout. See `docs/agents/domain.md`.
+
+### Release runbook
+
+Release experience notes for the next publishing agent. See `docs/agents/release.md`.
