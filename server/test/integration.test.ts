@@ -1273,6 +1273,13 @@ describe("broker integration (fake telegram + fake vault)", () => {
     );
     const renewal = postSpecApproval(stack, specApprovalBody());
     await waitForMessages(stack.telegram, 2);
+    // The old grant is still approved while the renewal ask is pending: status
+    // reports both rather than hiding one behind the other.
+    const whilePending = await getSpecStatus(stack, SPEC);
+    expect(whilePending.body.approved).toHaveLength(1);
+    expect(whilePending.body.pending).toEqual([
+      expect.objectContaining({ item: "Example API", field: "password" }),
+    ]);
     stack.telegram.pressButton(firstCallback(stack.telegram, 1, ":deny"), OWNER);
     expect((await renewal).body).toEqual({ approved: false, reason: "denied" });
 

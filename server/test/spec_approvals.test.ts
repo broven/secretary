@@ -167,6 +167,27 @@ test("an Item removed while the spec card is pending fails the approval without 
   expect(row?.status).toBe("error");
 });
 
+test("removing a pre-covered unit while the card is parked also fails the whole approval", async () => {
+  const db = new Database(":memory:");
+  const grants = new GrantStore(db);
+  const stack = makeStack({ grants });
+  const username = { item_id: ITEM_ID, item: ITEM, field: "username" as const };
+  // Username already covered; password is the unit that needs the card.
+  stack.specs.save(SPEC, [username], uuid(9), "owner", new Date().toISOString());
+  stack.approver.beforeDecision = () => {
+    // Remove only the pre-covered unit, exactly as WriteBroker.remove does:
+    // advance the Grant generation and delete the pointing spec rows. The
+    // request's answer depends on that unit's expiry too, so the whole
+    // approval must fail rather than crash on a missing grant.
+    grants.revokeForItem(ITEM_ID, "username");
+    stack.specs.revokeForItem(ITEM_ID, "username");
+  };
+  const { pending } = await stack.broker.prepare(specBody(uuid(10), ["password", "username"]), CLIENT);
+  await expect(pending).rejects.toThrow("条目在审批期间被删除");
+
+  expect(stack.specs.status(SPEC).approved).toEqual([]);
+});
+
 test("a grant with less than 2 days left asks for renewal; more than 2 days does not", async () => {
   let clock = Date.parse("2030-01-01T00:00:00.000Z");
   const stack = makeStack({ now: () => clock });

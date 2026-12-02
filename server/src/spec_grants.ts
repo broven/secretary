@@ -332,8 +332,6 @@ export class SpecGrantStore {
         WHERE spec = ? AND expires_at > ?
         ORDER BY item_name, field`,
     ).all(reference, nowMs);
-    const approvedKeys = new Set(grants.map((row) => specUnitKey(row.item_id, row.field)));
-
     const pendingRows = this.db.query<SpecRequestRow, [string, number]>(
       `SELECT * FROM ${SPEC_REQUEST_TABLE}
         WHERE spec = ? AND status = 'pending' AND deadline > ?
@@ -344,7 +342,9 @@ export class SpecGrantStore {
     for (const row of pendingRows) {
       for (const unit of parseUnits(row.units_json)) {
         const key = specUnitKey(unit.item_id, unit.field);
-        if (approvedKeys.has(key) || pendingKeys.has(key)) continue;
+        // A unit can be both approved (old grant) and pending (renewal ask):
+        // report both rather than hiding the outstanding ask behind the grant.
+        if (pendingKeys.has(key)) continue;
         pendingKeys.add(key);
         pending.push({
           item: unit.item,

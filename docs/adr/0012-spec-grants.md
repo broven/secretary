@@ -59,7 +59,8 @@ Accepted。扩展 ADR-0011（长期授权仍是 Grant 行），保留 ADR-0009 �
 - `GET /v1/spec-grants?spec=…`：返回 `approved`（未过期，含
   `remaining_seconds`）、`pending`（含 request_id 与 deadline）、`denied`
   （该单元**最近一次请求**的结果是拒绝或超时；即使旧授权仍然有效也照样列出，
-  这样续签被拒能被调用方看到；之后新的批准会自然清掉它）。超过 deadline 仍
+  这样续签被拒能被调用方看到；之后新的批准会自然清掉它。`approved` 与
+  `pending` 可以同时出现：旧授权仍然有效，同时有一个续签请求在等。超过 deadline 仍
   停在 pending 的请求（例如 Broker 重启遗留）按 timeout 处理，不进 pending；
   `error` 行两边都不进。
 

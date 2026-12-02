@@ -133,3 +133,20 @@ test("a live pending ask still suppresses a denial; an expired one does not", ()
   expect(store.status(SPEC).denied).toEqual([]);
   expect(store.status(SPEC).pending).toHaveLength(1);
 });
+
+test("an approved unit can also have a pending renewal ask", () => {
+  const { store } = makeStore();
+  const approval = "00000000-0000-4000-8000-000000000014";
+  store.save(SPEC, [UNIT], approval, "owner", new Date(NOW).toISOString());
+  const renewal = "00000000-0000-4000-8000-000000000015";
+  store.recordRequest(renewal, SPEC, [UNIT], NOW + 60_000);
+
+  const status = store.status(SPEC);
+  expect(status.approved).toHaveLength(1);
+  expect(status.pending).toEqual([{
+    item: ITEM,
+    field: "password",
+    request_id: renewal,
+    deadline: new Date(NOW + 60_000).toISOString(),
+  }]);
+});

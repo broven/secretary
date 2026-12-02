@@ -311,7 +311,10 @@ export class SpecBroker {
       // from a snapshot whose Item/Field no longer exists.
       if (this.deps.grants && prepared.revocationSnapshot) {
         try {
-          this.deps.grants.assertNotRevoked(prepared.revocationSnapshot, prepared.needed);
+          // Check every unit, not only the ones needing approval: a unit that
+          // was pre-covered can be removed while the card is parked, and the
+          // response's "earliest expiry" needs that grant to still exist.
+          this.deps.grants.assertNotRevoked(prepared.revocationSnapshot, prepared.units);
         } catch (error) {
           if (error instanceof GrantRevokedDuringApprovalError) {
             throw new RequestError("条目在审批期间被删除", 409);
