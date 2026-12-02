@@ -28,8 +28,10 @@ type FakeItem =
 class FakeVault implements Vault {
   syncCount = 0;
   private readonly items: Array<ResolvedItem & { values: Partial<Record<SecretField, string>> }>;
-  constructor(items: FakeItem[]) {
+  private readonly resolveDelayMs: number;
+  constructor(items: FakeItem[], resolveDelayMs = 0) {
     this.items = items.map((item) => ({ created_at: item.revision, how_to_get: "", ...item }));
+    this.resolveDelayMs = resolveDelayMs;
   }
   async catalog(query = "") {
     const normalized = query.trim().toLowerCase();
@@ -53,6 +55,7 @@ class FakeVault implements Vault {
     throw new Error("fake vault: read-only");
   }
   async resolveByName(names: string[]) {
+    if (this.resolveDelayMs > 0) await Bun.sleep(this.resolveDelayMs);
     return resolveNamesAgainstCatalog(names, this.items);
   }
   async itemNames() {
@@ -92,7 +95,7 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()!();
 });
 
-async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise<Stack> {
+async function startStack(options: { approvalTimeoutMs?: number; vaultResolveDelayMs?: number } = {}): Promise<Stack> {
   const db = new Database(":memory:");
   const grants = new GrantStore(db);
   const specs = new SpecGrantStore(db);
@@ -115,7 +118,7 @@ async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise
       fields: ["password"],
       values: { password: "other-secret-value" },
     },
-  ]);
+  ], options.vaultResolveDelayMs ?? 0);
   const telegram = await startFakeTelegram();
   const approver = new TelegramApprover(
     { botToken: "test-bot-token", chatId: "100", allowedUserIds: [OWNER], apiBase: telegram.url },
@@ -1187,6 +1190,71 @@ describe("broker integration (fake telegram + fake vault)", () => {
       expect.objectContaining({ item: "Example API", field: "password", decided_at: expect.any(String) }),
       expect.objectContaining({ item: "Example API", field: "username", decided_at: expect.any(String) }),
     ]));
+  }, 20_000);
+
+  test("a mixed Grant + spec hit tells the Owner the revoke button leaves the spec authorization in place", async () => {
+    const stack = await startStack();
+    // Both units covered by an ordinary Grant first…
+    const ordinary = postRequest(stack, requestBody({
+      items: [{
+        name: "Example API",
+        bindings: [
+          { field: "password", env: "EXAMPLE_TOKEN" },
+          { field: "username", env: "EXAMPLE_USER" },
+        ],
+      }],
+    }, (await clientKeys()).publicKeyJwk));
+    await waitForMessages(stack.telegram, 1);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":approve_1h"), OWNER);
+    expect((await ordinary).body.approved).toBe(true);
+    // …and username ALSO covered by the spec. The selected hit for username is
+    // the Grant, but revoking it must not hide the spec coverage underneath.
+    const specPending = postSpecApproval(stack, specApprovalBody({
+      items: [{ name: "Example API", fields: ["username"] }],
+    }));
+    await waitForMessages(stack.telegram, 2);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 1, ":approve"), OWNER);
+    expect((await specPending).body.approved).toBe(true);
+
+    const body = requestBody({
+      spec: SPEC,
+      command_argv: ["mixed-coverage-tool", "run"],
+      items: [{
+        name: "Example API",
+        bindings: [
+          { field: "password", env: "EXAMPLE_TOKEN" },
+          { field: "username", env: "EXAMPLE_USER" },
+        ],
+      }],
+    }, (await clientKeys()).publicKeyJwk);
+    const fast = await postRequest(stack, body);
+    expect(fast.body.grant_reused).toBe(true);
+
+    await waitForMessages(stack.telegram, 3);
+    const sighting = stack.telegram.sentMessages[2];
+    expect(sighting.disable_notification).toBe(true);
+    expect(sighting.text).toContain("另有 spec");
+    expect(sighting.text).toContain(SPEC);
+    expect(sighting.text).toContain("Example API.username");
+    expect(sighting.text).toContain("吊销按钮不影响 spec 授权");
+    // The ordinary row is still revocable, so the button stays.
+    expect(sighting.reply_markup?.inline_keyboard.flat().length ?? 0).toBeGreaterThan(0);
+  }, 20_000);
+
+  test("two HTTP deliveries of one request_id share one card instead of 500ing", async () => {
+    const stack = await startStack({ vaultResolveDelayMs: 100 });
+    const body = specApprovalBody();
+    // Both deliveries must be in preflight at once for the old race to show.
+    const first = postSpecApproval(stack, body);
+    const second = postSpecApproval(stack, body);
+    await waitForMessages(stack.telegram, 1);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":approve"), OWNER);
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(a.body.approved).toBe(true);
+    expect(b.body.approved).toBe(true);
+    expect(stack.telegram.sentMessages).toHaveLength(1);
   }, 20_000);
 
   test("invalid specs and unknown items/fields are 400s", async () => {

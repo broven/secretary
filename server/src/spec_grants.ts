@@ -269,6 +269,23 @@ export class SpecGrantStore {
     return persist.immediate();
   }
 
+  /**
+   * Delete spec grants pointing at an Item, or one Field of it. Called by the
+   * existing Remove operation: deleting the credential must also end the
+   * authorization to use it. This is the Remove semantics applied to a second
+   * table, not a new revocation surface (ADR-0012).
+   */
+  revokeForItem(itemId: string, field?: string): number {
+    const item = assertSecretItemId(itemId);
+    const result = field === undefined
+      ? this.db.run(`DELETE FROM ${SPEC_GRANT_TABLE} WHERE item_id = ?`, [item])
+      : this.db.run(
+        `DELETE FROM ${SPEC_GRANT_TABLE} WHERE item_id = ? AND field = ?`,
+        [item, assertField(field)],
+      );
+    return result.changes;
+  }
+
   /** Record a parked approval request so `spec status` can report it as pending. */
   recordRequest(requestId: string, spec: string, units: SpecUnit[], deadlineMs: number): void {
     if (typeof requestId !== "string" || !UUID.test(requestId)) throw new Error("invalid request_id");
@@ -316,7 +333,7 @@ export class SpecGrantStore {
     const pendingRows = this.db.query<SpecRequestRow, [string, number]>(
       `SELECT * FROM ${SPEC_REQUEST_TABLE}
         WHERE spec = ? AND status = 'pending' AND deadline > ?
-        ORDER BY created_at, request_id`,
+        ORDER BY rowid`,
     ).all(reference, nowMs);
     const pending: SpecGrantView["pending"] = [];
     const pendingKeys = new Set<string>();
@@ -334,17 +351,27 @@ export class SpecGrantStore {
       }
     }
 
-    // Newest request per unit decides whether it is "denied". A later approval
-    // (or a still-pending ask) clears the denial.
+    // "Newest request per unit" must follow insertion order. created_at is only
+    // millisecond-granular, and request ids are random UUIDs, so ordering by
+    // (created_at, request_id) can pick an arbitrary row from the same
+    // millisecond. rowid is the ledger's monotonic insert order.
     const requestRows = this.db.query<SpecRequestRow, [string]>(
-      `SELECT * FROM ${SPEC_REQUEST_TABLE} WHERE spec = ? ORDER BY created_at DESC, request_id DESC`,
+      `SELECT * FROM ${SPEC_REQUEST_TABLE} WHERE spec = ? ORDER BY rowid DESC`,
     ).all(reference);
+    // An ask that is still parked is not a denial, no matter how old it is
+    // relative to a later failed ask.
+    for (const row of requestRows) {
+      if (row.status !== "pending") continue;
+      for (const unit of parseUnits(row.units_json)) {
+        pendingKeys.add(specUnitKey(unit.item_id, unit.field));
+      }
+    }
     const denied: SpecGrantView["denied"] = [];
     const seen = new Set<string>();
     for (const row of requestRows) {
       for (const unit of parseUnits(row.units_json)) {
         const key = specUnitKey(unit.item_id, unit.field);
-        if (seen.has(key) || approvedKeys.has(key)) continue;
+        if (seen.has(key) || approvedKeys.has(key) || pendingKeys.has(key)) continue;
         seen.add(key);
         if (row.status !== "denied" && row.status !== "timeout") continue;
         denied.push({

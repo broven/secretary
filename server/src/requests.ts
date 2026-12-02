@@ -445,7 +445,27 @@ export class RequestBroker {
       const ttl = [...hits].sort((a, b) => a.until - b.until)[0].ttl;
       const grantHits = hits.filter((hit) => hit.kind === "grant");
       const hitKeys = grantHits.map((hit) => hit.grant!.grant_key);
-      const specHit = hits.some((hit) => hit.kind === "spec");
+      // Mixed coverage: the revoke button only deletes Grant rows, so whenever
+      // this request has both a Grant hit and units a spec grant covers, the
+      // Owner must see what will still be authorized afterwards. Count a unit
+      // even when its selected hit was the Grant: after revoking, the spec row
+      // is what keeps the same request flying.
+      const specCoveredUnits = request.spec
+        ? units.filter((unit) => specGrants.has(specUnitKey(unit.item_id, unit.field)))
+        : [];
+      const specCoverage = request.spec && grantHits.length > 0 && specCoveredUnits.length > 0
+        ? {
+          spec: request.spec,
+          units: specCoveredUnits.map((unit) => ({
+            item: namesByItemId.get(unit.item_id) ?? unit.item_id,
+            field: unit.field,
+          })),
+          expires_at: new Date(Math.min(
+            ...specCoveredUnits.map((unit) =>
+              Date.parse(specGrants.get(specUnitKey(unit.item_id, unit.field))!.expires_at)),
+          )).toISOString(),
+        }
+        : undefined;
       const sighting = this.deps.grants.recordSighting(
         identity,
         commandHash,
@@ -471,6 +491,7 @@ export class RequestBroker {
           // Spec grants have no active revocation; a button that cannot revoke
           // anything is worse than none (ADR-0012).
           revocable: hitKeys.length > 0,
+          ...(specCoverage ? { spec_coverage: specCoverage } : {}),
         };
         // Persist the revoke-button mapping BEFORE the notification goes
         // out, so the button resolves even across a broker restart.
@@ -489,7 +510,7 @@ export class RequestBroker {
       const envelope = await this.encryptForRequest(request, units);
       this.log(
         `request ${request.request_id}: fast path (${client.name} @ ${request.repo}` +
-        `${inlineShell ? ", inline shell" : ""}${specHit ? `, spec grant ${request.spec}` : ""})`,
+        `${inlineShell ? ", inline shell" : ""}${specCoveredUnits.length > 0 ? `, spec grant ${request.spec}` : ""})`,
       );
       return {
         approved: true,

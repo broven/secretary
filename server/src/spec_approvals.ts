@@ -35,6 +35,11 @@ import { isValidFieldName, type ResolvedItem, type Vault } from "./vault.ts";
 export const MAX_SPEC_FIELDS_PER_ITEM = 10;
 /** Mirrors MAX_UNITS_PER_REQUEST in requests.ts. */
 export const MAX_SPEC_UNITS = 20;
+/**
+ * Ask again once a unit has less than two days left, so unattended work never
+ * hits a cliff mid-run. A unit with more than this keeps its current expiry.
+ */
+export const SPEC_RENEWAL_WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
 
 /** How long a settled request_id keeps answering duplicate deliveries. */
 const COMPLETED_RESULT_TTL_MS = 10 * 60 * 1000;
@@ -128,11 +133,18 @@ type Prepared = {
   immediate?: SpecApprovalResult;
 };
 
+type InflightSpec = {
+  /** Shared by every delivery of this request_id, from the first await onward. */
+  preparation: Promise<{ pending: Promise<SpecApprovalResult> }>;
+  /** When a settled entry stops answering duplicate deliveries; null while pending. */
+  expiresAt: number | null;
+};
+
 export class SpecBroker {
   private readonly now: () => number;
   private readonly log: (message: string) => void;
   /** request_id (scoped by client) → in-flight or recently settled result. */
-  private readonly inflight = new Map<string, { promise: Promise<SpecApprovalResult>; expiresAt: number | null }>();
+  private readonly inflight = new Map<string, InflightSpec>();
 
   constructor(private readonly deps: SpecBrokerDeps) {
     this.now = deps.now ?? Date.now;
@@ -152,23 +164,43 @@ export class SpecBroker {
     const key = `${client.client_id}\0${parsed.request_id}`;
     const existing = this.inflight.get(key);
     if (existing && (existing.expiresAt === null || existing.expiresAt > this.now())) {
-      return { pending: existing.promise };
+      return await existing.preparation;
     }
+    // Register the entry in the SAME tick as the parse, BEFORE the first await
+    // (vault resolution). Otherwise a second delivery of the same request_id
+    // runs its own preflight and both reach recordRequest(), where one loses on
+    // the request-ledger PRIMARY KEY (HTTP 500). Duplicate deliveries must
+    // share one execution, exactly like POST /v1/requests.
+    const entry: InflightSpec = { preparation: undefined as never, expiresAt: null };
+    entry.preparation = this.prepareOnce(parsed, entry);
+    this.inflight.set(key, entry);
+    try {
+      return await entry.preparation;
+    } catch (error) {
+      if (this.inflight.get(key) === entry) this.inflight.delete(key);
+      throw error;
+    }
+  }
+
+  private async prepareOnce(
+    parsed: ParsedSpecApproval,
+    entry: InflightSpec,
+  ): Promise<{ pending: Promise<SpecApprovalResult> }> {
     const prepared = await this.prepareResolved(parsed);
-    if (prepared.immediate) return { pending: Promise.resolve(prepared.immediate) };
-    const entry: { promise: Promise<SpecApprovalResult>; expiresAt: number | null } = {
-      promise: this.waitForDecision(parsed, prepared),
-      expiresAt: null,
-    };
-    entry.promise.finally(() => {
+    if (prepared.immediate) {
+      entry.expiresAt = this.now() + COMPLETED_RESULT_TTL_MS;
+      this.sweepInflight();
+      return { pending: Promise.resolve(prepared.immediate) };
+    }
+    const pending = this.waitForDecision(parsed, prepared);
+    pending.finally(() => {
       entry.expiresAt = this.now() + COMPLETED_RESULT_TTL_MS;
       this.sweepInflight();
     }).catch(() => {
       // The rejection is delivered to the waiting HTTP caller; this handler
       // only exists so the cleanup chain cannot raise an unhandled rejection.
     });
-    this.inflight.set(key, entry);
-    return { pending: entry.promise };
+    return { pending };
   }
 
   private sweepInflight(): void {
@@ -199,7 +231,14 @@ export class SpecBroker {
       }
     }
     const covered = this.deps.specs.findValid(parsed.spec, units);
-    const needed = units.filter((unit) => !covered.has(specUnitKey(unit.item_id, unit.field)));
+    // Two reasons to ask: never covered, or close enough to expiry that an
+    // unattended run could outlive the grant. Approving always re-extends to
+    // seven days from the decision.
+    const needed = units.filter((unit) => {
+      const grant = covered.get(specUnitKey(unit.item_id, unit.field));
+      if (!grant) return true;
+      return Date.parse(grant.expires_at) - this.now() < SPEC_RENEWAL_WINDOW_MS;
+    });
     if (needed.length === 0) {
       const earliest = Math.min(
         ...units.map((unit) => Date.parse(covered.get(specUnitKey(unit.item_id, unit.field))!.expires_at)),
@@ -214,47 +253,77 @@ export class SpecBroker {
     const deadline = this.now() + timeoutMs;
     this.deps.specs.recordRequest(parsed.request_id, parsed.spec, prepared.needed, deadline);
 
-    const neededKeys = new Set(prepared.needed.map((unit) => specUnitKey(unit.item_id, unit.field)));
-    const cardItems = parsed.items.map((item) => ({
-      name: item.name,
-      fields: item.fields.filter((field) => {
-        const resolved = prepared.units.find((unit) => unit.item === item.name && unit.field === field)!;
-        return neededKeys.has(specUnitKey(resolved.item_id, field));
-      }),
-    })).filter((item) => item.fields.length > 0);
-    const card: SpecApprovalCard = {
-      id: parsed.request_id,
-      spec: parsed.spec,
-      ...(parsed.reason ? { reason: parsed.reason } : {}),
-      items: cardItems,
-      expires_at: new Date(deadline).toISOString(),
-    };
-    this.log(
-      `spec ${parsed.spec}: awaiting approval (${prepared.needed.length} units, request ${parsed.request_id})`,
-    );
-    const decision: SpecApprovalDecision = await this.deps.approver.requestSpecApproval(card, timeoutMs);
-    const decidedAt = decision.approved ? decision.decided_at : new Date(this.now()).toISOString();
-    if (!decision.approved) {
-      this.deps.specs.settleRequest(parsed.request_id, decision.reason, decidedAt);
-      this.log(`spec ${parsed.spec}: ${decision.reason}`);
-      return { approved: false, reason: decision.reason };
+    // From here on every exit must settle the ledger row. A rendering or
+    // Telegram-send failure means no card reached the Owner; leaving the row
+    // pending would make `spec status` claim an ask that nobody can answer.
+    let settled = false;
+    try {
+      const neededKeys = new Set(prepared.needed.map((unit) => specUnitKey(unit.item_id, unit.field)));
+      const cardItems = parsed.items.map((item) => ({
+        name: item.name,
+        fields: item.fields.filter((field) => {
+          const resolved = prepared.units.find((unit) => unit.item === item.name && unit.field === field)!;
+          return neededKeys.has(specUnitKey(resolved.item_id, field));
+        }),
+      })).filter((item) => item.fields.length > 0);
+      const card: SpecApprovalCard = {
+        id: parsed.request_id,
+        spec: parsed.spec,
+        ...(parsed.reason ? { reason: parsed.reason } : {}),
+        items: cardItems,
+        expires_at: new Date(deadline).toISOString(),
+      };
+      this.log(
+        `spec ${parsed.spec}: awaiting approval (${prepared.needed.length} units, request ${parsed.request_id})`,
+      );
+      const decision: SpecApprovalDecision = await this.deps.approver.requestSpecApproval(card, timeoutMs);
+      if (!decision.approved) {
+        this.deps.specs.settleRequest(
+          parsed.request_id,
+          decision.reason,
+          new Date(this.now()).toISOString(),
+        );
+        settled = true;
+        this.log(`spec ${parsed.spec}: ${decision.reason}`);
+        return { approved: false, reason: decision.reason };
+      }
+      this.deps.specs.save(
+        parsed.spec,
+        prepared.needed,
+        parsed.request_id,
+        decision.decided_by,
+        decision.decided_at,
+      );
+      // The grant exists and shows under `approved` from now on, so a denied
+      // marker would be wrong even if the ledger update below fails.
+      settled = true;
+      this.deps.specs.settleRequest(parsed.request_id, "approved", decision.decided_at);
+      // The answer is when the request set as a whole stops being wholly
+      // covered: the earliest expiry among every unit asked for, including
+      // pre-covered ones.
+      const live = this.deps.specs.findValid(parsed.spec, prepared.units);
+      const earliest = Math.min(
+        ...prepared.units.map((unit) => Date.parse(live.get(specUnitKey(unit.item_id, unit.field))!.expires_at)),
+      );
+      this.log(`spec ${parsed.spec}: approved by ${decision.decided_by ?? "?"} until ${new Date(earliest).toISOString()}`);
+      return { approved: true, expires_at: new Date(earliest).toISOString() };
+    } catch (error) {
+      if (!settled) {
+        try {
+          this.deps.specs.settleRequest(
+            parsed.request_id,
+            "denied",
+            new Date(this.now()).toISOString(),
+          );
+        } catch (settleError) {
+          this.log(
+            `spec ${parsed.spec}: could not settle failed request: ` +
+            `${settleError instanceof Error ? settleError.message : String(settleError)}`,
+          );
+        }
+      }
+      throw error;
     }
-    this.deps.specs.save(
-      parsed.spec,
-      prepared.needed,
-      parsed.request_id,
-      decision.decided_by,
-      decision.decided_at,
-    );
-    this.deps.specs.settleRequest(parsed.request_id, "approved", decision.decided_at);
-    // The answer is when the request set as a whole stops being wholly covered:
-    // the earliest expiry among every unit asked for, including pre-covered ones.
-    const live = this.deps.specs.findValid(parsed.spec, prepared.units);
-    const earliest = Math.min(
-      ...prepared.units.map((unit) => Date.parse(live.get(specUnitKey(unit.item_id, unit.field))!.expires_at)),
-    );
-    this.log(`spec ${parsed.spec}: approved by ${decision.decided_by ?? "?"} until ${new Date(earliest).toISOString()}`);
-    return { approved: true, expires_at: new Date(earliest).toISOString() };
   }
 
   /** GET /v1/spec-grants?spec=… — canonical validation, then the listing. */

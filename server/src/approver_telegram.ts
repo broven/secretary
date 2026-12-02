@@ -376,6 +376,16 @@ export function buildSightingMessages(card: SightingCard): string[] {
       `<b>${escapeHtml(limit(`密钥 ${index + 1} · ${item.name}`, 260))}</b>: ${escapeHtml(limit(mapping, FIELD_VALUE_LIMIT))}`,
     );
   });
+  if (card.spec_coverage) {
+    const covered = card.spec_coverage.units
+      .map((unit) => `${unit.item}.${unit.field}`)
+      .join("、");
+    blocks.push(
+      `<b>另有 spec 授权</b>: <code>${escapeHtml(limit(card.spec_coverage.spec, FIELD_VALUE_LIMIT))}</code> ` +
+      `授权覆盖 ${escapeHtml(limit(covered, FIELD_VALUE_LIMIT))}，到期 ` +
+      `<code>${escapeHtml(card.spec_coverage.expires_at)}</code>；吊销按钮不影响 spec 授权。`,
+    );
+  }
   blocks.push([
     `<b>授权到期</b>: <code>${escapeHtml(card.expires_at)}</code>`,
     `<b>仓库</b>: <code>${escapeHtml(limit(card.repo, FIELD_VALUE_LIMIT))}</code>`,

@@ -58,6 +58,17 @@ export type SightingCard = {
    * Absent means true (ordinary Grant rows back the Sighting).
    */
   revocable?: boolean;
+  /**
+   * Present only when an ordinary Grant and a spec grant both cover parts of
+   * this Request. The revoke button deletes Grant rows; the spec authorization
+   * survives it, and the Owner must be told (ADR-0012).
+   */
+  spec_coverage?: {
+    spec: string;
+    units: Array<{ item: string; field: string }>;
+    /** Earliest spec expiry among the covered units, ISO. */
+    expires_at: string;
+  };
 };
 
 /** One entry of the Owner's grant listing: one approval as it stands now. */
