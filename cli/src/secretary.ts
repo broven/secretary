@@ -1051,7 +1051,12 @@ async function brokerJson(
      * always exceeds the server's configured approval timeout. */
     bodyTimeoutMsFromResponse?: (response: Response) => number;
     signal?: AbortSignal;
-    onNetworkError?: (error: unknown) => Error;
+    /**
+     * `headers`: no response byte arrived yet, so the broker's receipt of the
+     * request is unconfirmed. `body`: the long poll started; the request exists
+     * server-side and its outcome is merely unknown.
+     */
+    onNetworkError?: (error: unknown, phase: "headers" | "body") => Error;
   },
 ): Promise<unknown> {
   const controller = new AbortController();
@@ -1076,7 +1081,7 @@ async function brokerJson(
       // A cert failure gets rewritten with the host and remedy. Any other network
       // failure goes through the caller's wrapper (exec fails closed: no resend).
       if (isTlsCertError(error)) throw describeTlsCertError(url.host, error);
-      throw init.onNetworkError ? init.onNetworkError(error) : error;
+      throw init.onNetworkError ? init.onNetworkError(error, "headers") : error;
     }
     if (init.bodyTimeoutMsFromResponse) {
       clearTimeout(timer);
@@ -1085,7 +1090,7 @@ async function brokerJson(
     try {
       text = await readTextLimited(response);
     } catch (error) {
-      throw init.onNetworkError ? init.onNetworkError(error) : error;
+      throw init.onNetworkError ? init.onNetworkError(error, "body") : error;
     }
   } finally {
     clearTimeout(timer);
@@ -1543,11 +1548,21 @@ async function runSpec(
     body,
     timeoutMs: HEADER_TIMEOUT_MS,
     bodyTimeoutMsFromResponse: () => APPROVAL_WAIT_MS,
-    // Same contract as exec: this client stops waiting, the request does not
-    // stop existing. Never re-send; ask `spec status` instead.
-    onNetworkError: (error) => {
+    // Same contract as exec for the long poll, but the phase matters: a
+    // timeout before the first response byte cannot claim the card is live,
+    // because we never learned whether the broker received the request.
+    onNetworkError: (error, phase) => {
       const message = error instanceof Error ? error.message : String(error);
-      if (error instanceof Error && error.name === "TimeoutError") {
+      const timedOut = error instanceof Error && error.name === "TimeoutError";
+      if (phase === "headers") {
+        return new Error(
+          `没有确认 broker 收到 spec ${invocation.spec} 的审批请求（request_id=${requestId}）：` +
+          `首包之前${timedOut ? "超时" : "连接失败"}。\n` +
+          `审批卡片可能没有推送；先运行 approved-secret spec status ${invocation.spec} 查看，` +
+          `不要盲目重复提交：${message}`,
+        );
+      }
+      if (timedOut) {
         return Object.assign(
           new Error(
             `Owner 尚未批准 spec ${invocation.spec}（request_id=${requestId}）。审批卡片已推送，仍然有效。\n` +

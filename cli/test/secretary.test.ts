@@ -953,15 +953,34 @@ describe("spec approve / status", () => {
     }
   });
 
-  test("giving up on the wait is exit 75 and points at spec status", async () => {
+  test("a timeout before the first response byte is a failure, not 75", async () => {
     const context = makeSpecDeps(() => {
       throw Object.assign(new Error("aborted"), { name: "TimeoutError" });
     });
     expect(await main([
       "--cwd", "/repo", "spec", "approve", "BROVEN/SECRETARY#25",
       "--item", "Example API", "password",
+    ], context.deps)).toBe(1);
+    const stderr = context.stderr.join("");
+    // The broker never confirmed receipt, so claiming the card is live would be
+    // a lie; the honest answer is "unknown, check spec status".
+    expect(stderr).toContain("没有确认");
+    expect(stderr).toContain("spec status");
+    expect(stderr).not.toContain("卡片已推送");
+  });
+
+  test("a timeout while reading the decision body is exit 75 and points at spec status", async () => {
+    const context = makeSpecDeps(() => new Response(new ReadableStream({
+      start(controller) {
+        controller.error(Object.assign(new Error("aborted"), { name: "TimeoutError" }));
+      },
+    })));
+    expect(await main([
+      "--cwd", "/repo", "spec", "approve", "BROVEN/SECRETARY#25",
+      "--item", "Example API", "password",
     ], context.deps)).toBe(75);
     const stderr = context.stderr.join("");
+    expect(stderr).toContain("卡片已推送");
     expect(stderr).toContain("spec status");
     expect(stderr).toContain("仍然有效");
   });
