@@ -22,6 +22,8 @@ export const KEYCHAIN_ACCOUNT = "secretary";
 export const URL_ENV = "SECRETARY_URL";
 export const TOKEN_ENV = "SECRETARY_TOKEN";
 export const CLIENT_ENV = "SECRETARY_CLIENT_ID";
+/** Optional spec reference carried by every exec; see ADR-0012. */
+export const SPEC_ENV = "SECRETARY_SPEC";
 
 /** Injected by cli/build.sh via --define; "dev" for an unreleased local build. */
 declare const SECRETARY_BUILD_VERSION: string | undefined;
@@ -79,6 +81,11 @@ const MIN_REASON_LENGTH = 10;
 const MAX_REASON_LENGTH = 2000;
 const MAX_ARGV_ENTRIES = 200;
 const MAX_ARGV_ENTRY_LENGTH = 4096;
+/** Canonical spec reference; the CLI lowercases before validating. */
+const SPEC_REFERENCE = /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*#[1-9][0-9]*$/;
+const APPROVE_USAGE =
+  "用法：secretary spec approve <owner/repo#N> --item 条目名 字段[,字段] [--item ...] [--reason \"理由\"]";
+const SPEC_USAGE = "用法：secretary spec approve|status <owner/repo#N> [--json]";
 
 // "username", "password", or a custom field name on the login item. Custom
 // names may not contain '=' or ',' (binding syntax) or control characters.
@@ -166,8 +173,19 @@ export type ExecItem = { itemName: string; bindings: Binding[] };
 export type WriteOperation = "create" | "update" | "remove";
 export type WriteFieldSpec = { name: CatalogField; source: "inline" | "owner" };
 
+export type SpecItemSpec = { name: string; fields: CatalogField[] };
+
 export type ParsedInvocation =
   | { action: "version" }
+  | {
+    action: "spec";
+    cwd: string;
+    specAction: "approve" | "status";
+    spec: string;
+    items: SpecItemSpec[];
+    reason?: string;
+    json: boolean;
+  }
   | { action: "list"; cwd: string; query: string; json: boolean }
   | {
     action: "write";
@@ -183,6 +201,15 @@ export type ParsedInvocation =
   }
   | { action: "exec"; cwd: string; items: ExecItem[]; command: string[]; reason: string }
   | { action: "auth"; cwd: string; authAction: AuthAction; value?: string };
+
+/** Canonical lowercase `owner/repo#N`; anything else is a hard error. */
+export function normalizeSpecReference(value: unknown): string {
+  const spec = String(value ?? "").trim().toLowerCase();
+  if (!SPEC_REFERENCE.test(spec)) {
+    throw new Error(`spec 引用无效：${String(value ?? "")}（应为小写 owner/repo#N，如 acme/site#42）`);
+  }
+  return spec;
+}
 
 function isReservedEnv(name: string): boolean {
   return RESERVED_ENV.has(name) || RESERVED_PREFIXES.some((prefix) => name.startsWith(prefix));
@@ -414,6 +441,80 @@ export function parseWriteInvocation(
 const AUTH_ACTIONS_NO_VALUE: AuthAction[] = ["import", "status", "delete"];
 const AUTH_ACTIONS_WITH_VALUE: AuthAction[] = ["set-url", "set-client-id"];
 
+function normalizeSpecReason(value: string): string {
+  const reason = value.trim().replace(/\s+/g, " ");
+  if (reason.length < MIN_REASON_LENGTH) {
+    throw new Error(`--reason 至少 ${MIN_REASON_LENGTH} 个字符`);
+  }
+  if (reason.length > MAX_REASON_LENGTH) throw new Error("--reason 过长");
+  return reason;
+}
+
+export function parseSpecInvocation(cwd: string, rest: string[]): ParsedInvocation {
+  const sub = rest[0];
+  if (sub === "status") {
+    const args = rest.slice(1);
+    const specArg = args.find((arg) => !arg.startsWith("--"));
+    if (!specArg) throw new Error(SPEC_USAGE);
+    const unknown = args.filter((arg) => arg !== specArg && arg !== "--json");
+    if (unknown.length) throw new Error(SPEC_USAGE);
+    return {
+      action: "spec",
+      cwd,
+      specAction: "status",
+      spec: normalizeSpecReference(specArg),
+      items: [],
+      json: args.includes("--json"),
+    };
+  }
+  if (sub !== "approve") throw new Error(SPEC_USAGE);
+
+  let spec = "";
+  let reason: string | undefined;
+  const items: SpecItemSpec[] = [];
+  const byName = new Map<string, SpecItemSpec>();
+  for (let index = 1; index < rest.length; index++) {
+    const token = rest[index];
+    if (token === "--reason") {
+      if (reason !== undefined) throw new Error("--reason 只能给一次");
+      const value = rest[++index];
+      if (value === undefined) throw new Error(APPROVE_USAGE);
+      reason = normalizeSpecReason(value);
+      continue;
+    }
+    if (token === "--item") {
+      const name = rest[++index]?.trim();
+      if (!name || name.length > 200 || /[\u0000-\u001f\u007f]/.test(name)) {
+        throw new Error(`条目名无效：${name ?? ""}`);
+      }
+      const rawFields = rest[++index];
+      if (rawFields === undefined) throw new Error(APPROVE_USAGE);
+      const fields = rawFields.split(",").map((field) => field.trim());
+      if (fields.length === 0 || fields.some((field) => !isValidFieldName(field))) {
+        throw new Error(`字段无效：${rawFields}`);
+      }
+      let item = byName.get(name);
+      if (!item) {
+        item = { name, fields: [] };
+        byName.set(name, item);
+        items.push(item);
+      }
+      for (const field of fields) {
+        if (!item.fields.includes(field)) item.fields.push(field);
+      }
+      continue;
+    }
+    if (token.startsWith("--")) throw new Error(APPROVE_USAGE);
+    if (spec) throw new Error(APPROVE_USAGE);
+    spec = normalizeSpecReference(token);
+  }
+  if (!spec || items.length === 0) throw new Error(APPROVE_USAGE);
+  if (items.length > MAX_ITEMS) throw new Error(`一次最多 ${MAX_ITEMS} 个条目`);
+  const units = items.reduce((count, item) => count + item.fields.length, 0);
+  if (units > 20) throw new Error("一次最多 20 个字段");
+  return { action: "spec", cwd, specAction: "approve", spec, items, ...(reason ? { reason } : {}), json: false };
+}
+
 export function parseInvocation(args: string[]): ParsedInvocation {
   // Answered before the --cwd contract so `approved-secret --version` works
   // no matter how the entrypoint was reached.
@@ -423,6 +524,7 @@ export function parseInvocation(args: string[]): ParsedInvocation {
   const cwd = args[1];
   const action = args[2];
   const rest = args.slice(3);
+  if (action === "spec") return parseSpecInvocation(cwd, rest);
   if (action === "list") {
     const unknown = rest.filter((arg) => arg.startsWith("--") && arg !== "--json");
     if (unknown.length) throw new Error("用法：secretary list [关键词] [--json]");
@@ -453,7 +555,7 @@ export function parseInvocation(args: string[]): ParsedInvocation {
     if (command.some((part) => part.length > MAX_ARGV_ENTRY_LENGTH)) throw new Error("命令参数过长");
     return { action, cwd, items: parseItemGroups(tokens), command, reason };
   }
-  throw new Error("用法：secretary list|exec|create|ask-owner|update|remove|auth ...（--version 查看版本）");
+  throw new Error("用法：secretary list|exec|create|ask-owner|update|remove|spec|auth ...（--version 查看版本）");
 }
 
 function parseJson(text: string, context: string): unknown {
@@ -1334,6 +1436,150 @@ async function runWrite(
   return 1;
 }
 
+export type SpecStatusView = {
+  spec: string;
+  approved: Array<{ item: string; field: string; expires_at: string; remaining_seconds: number }>;
+  pending: Array<{ item: string; field: string; request_id: string; deadline: string }>;
+  denied: Array<{ item: string; field: string; decided_at: string }>;
+};
+
+function requireString(value: unknown, what: string): string {
+  if (typeof value !== "string" || !value) throw new Error(`secretary 返回的 ${what} 无效`);
+  return value;
+}
+
+export function parseSpecStatusResponse(value: unknown): SpecStatusView {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("secretary 返回结构无效");
+  const body = value as Record<string, unknown>;
+  const spec = requireString(body.spec, "spec");
+  if (!Array.isArray(body.approved) || !Array.isArray(body.pending) || !Array.isArray(body.denied)) {
+    throw new Error("secretary 返回结构无效");
+  }
+  const approved = body.approved.map((raw) => {
+    if (!raw || typeof raw !== "object") throw new Error("secretary 返回结构无效");
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.remaining_seconds !== "number" || !Number.isFinite(entry.remaining_seconds)) {
+      throw new Error("secretary 返回结构无效");
+    }
+    return {
+      item: requireString(entry.item, "条目名"),
+      field: requireString(entry.field, "字段名"),
+      expires_at: requireString(entry.expires_at, "到期时间"),
+      remaining_seconds: entry.remaining_seconds,
+    };
+  });
+  const pending = body.pending.map((raw) => {
+    if (!raw || typeof raw !== "object") throw new Error("secretary 返回结构无效");
+    const entry = raw as Record<string, unknown>;
+    return {
+      item: requireString(entry.item, "条目名"),
+      field: requireString(entry.field, "字段名"),
+      request_id: requireString(entry.request_id, "request_id"),
+      deadline: requireString(entry.deadline, "审批截止时间"),
+    };
+  });
+  const denied = body.denied.map((raw) => {
+    if (!raw || typeof raw !== "object") throw new Error("secretary 返回结构无效");
+    const entry = raw as Record<string, unknown>;
+    return {
+      item: requireString(entry.item, "条目名"),
+      field: requireString(entry.field, "字段名"),
+      decided_at: requireString(entry.decided_at, "决定时间"),
+    };
+  });
+  return { spec, approved, pending, denied };
+}
+
+function formatSpecStatus(view: SpecStatusView): string {
+  const lines = [`spec ${view.spec}`];
+  if (view.approved.length === 0 && view.pending.length === 0 && view.denied.length === 0) {
+    lines.push("没有已批准、待审批或已拒绝的条目。");
+    return `${lines.join("\n")}\n`;
+  }
+  lines.push(`已批准（${view.approved.length}）：`);
+  for (const entry of view.approved) {
+    lines.push(`  ${entry.item} · ${entry.field} — 到期 ${entry.expires_at}（剩余 ${entry.remaining_seconds} 秒）`);
+  }
+  lines.push(`待审批（${view.pending.length}）：`);
+  for (const entry of view.pending) {
+    lines.push(`  ${entry.item} · ${entry.field} — request ${entry.request_id}，截止 ${entry.deadline}`);
+  }
+  lines.push(`已拒绝（${view.denied.length}）：`);
+  for (const entry of view.denied) {
+    lines.push(`  ${entry.item} · ${entry.field} — ${entry.decided_at}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function runSpec(
+  invocation: Extract<ParsedInvocation, { action: "spec" }>,
+  config: BrokerConfig,
+  deps: ClientDeps,
+): Promise<number> {
+  if (invocation.specAction === "status") {
+    const url = new URL(`${config.url}/v1/spec-grants`);
+    url.searchParams.set("spec", invocation.spec);
+    const view = parseSpecStatusResponse(await brokerJson(deps, config.token, url, {
+      method: "GET",
+      timeoutMs: CATALOG_TIMEOUT_MS,
+    }));
+    deps.stdout(invocation.json ? `${JSON.stringify(view, null, 2)}\n` : formatSpecStatus(view));
+    return 0;
+  }
+
+  const requestId = deps.randomUUID().toLowerCase();
+  if (!UUID.test(requestId)) throw new Error("无法生成安全 request id");
+  const body = {
+    request_id: requestId,
+    spec: invocation.spec,
+    ...(invocation.reason ? { reason: invocation.reason } : {}),
+    items: invocation.items,
+  };
+  if (JSON.stringify(body).length > MAX_REQUEST_BODY_BYTES) throw new Error("请求体过大");
+
+  deps.stderr(`正在为 spec ${invocation.spec} 申请 7 天免审授权…`);
+  const raw: unknown = await brokerJson(deps, config.token, new URL(`${config.url}/v1/spec-approvals`), {
+    method: "POST",
+    body,
+    timeoutMs: HEADER_TIMEOUT_MS,
+    bodyTimeoutMsFromResponse: () => APPROVAL_WAIT_MS,
+    // Same contract as exec: this client stops waiting, the request does not
+    // stop existing. Never re-send; ask `spec status` instead.
+    onNetworkError: (error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof Error && error.name === "TimeoutError") {
+        return Object.assign(
+          new Error(
+            `Owner 尚未批准 spec ${invocation.spec}（request_id=${requestId}）。审批卡片已推送，仍然有效。\n` +
+            `用 approved-secret spec status ${invocation.spec} 查看结果；不要重复提交。`,
+          ),
+          { exitCode: EXIT_PENDING_APPROVAL },
+        );
+      }
+      return new Error(
+        `无法确认 spec ${invocation.spec} 的审批结果（request_id=${requestId}）；不会自动重发。\n` +
+        `用 approved-secret spec status ${invocation.spec} 查看结果：${message}`,
+      );
+    },
+  });
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && typeof (raw as { error?: unknown }).error === "string") {
+    throw new Error(`secretary 服务端错误：${String((raw as { error: string }).error).slice(0, 500)}`);
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("secretary 返回结构无效");
+  const result = raw as { approved?: unknown; reason?: unknown; expires_at?: unknown };
+  if (result.approved === true) {
+    const expiresAt = typeof result.expires_at === "string" ? Date.parse(result.expires_at) : NaN;
+    if (!Number.isFinite(expiresAt) || expiresAt <= deps.now()) throw new Error("secretary 返回的 spec 有效期无效");
+    deps.stdout(`spec ${invocation.spec} 已批准，7 天内免审（到期：${result.expires_at}）。\n`);
+    return 0;
+  }
+  if (result.approved === false && (result.reason === "denied" || result.reason === "timeout")) {
+    deps.stderr(result.reason === "denied" ? "spec 授权被拒绝。" : "spec 审批超时。");
+    return 1;
+  }
+  throw new Error("secretary 返回结构无效");
+}
+
 export async function main(args: string[], deps: ClientDeps = defaultDeps): Promise<number> {
   let invocation: ParsedInvocation;
   try {
@@ -1372,17 +1618,25 @@ export async function main(args: string[], deps: ClientDeps = defaultDeps): Prom
       return await runWrite(invocation, config, canonicalCwd, deps);
     }
 
+    if (invocation.action === "spec") {
+      return await runSpec(invocation, config, deps);
+    }
+
     // exec: exactly ONE blocking POST carries request + approval + credentials.
     // The request_id is the idempotency key and the envelope AAD binding.
     const requestId = deps.randomUUID().toLowerCase();
     if (!UUID.test(requestId)) throw new Error("无法生成安全 request id");
     const clientKeys = await generateClientKeyExchange();
     const repo = normalizeRepoIdentity(deps.gitRemote(canonicalCwd), canonicalCwd);
+    // Validated even when present-but-empty: a set SECRETARY_SPEC that cannot
+    // be used is a caller error, never silently dropped.
+    const spec = deps.env[SPEC_ENV] === undefined ? undefined : normalizeSpecReference(deps.env[SPEC_ENV]);
     const allBindings = invocation.items.flatMap((item) => item.bindings);
     const body = {
       request_id: requestId,
       reason: invocation.reason,
       repo,
+      ...(spec ? { spec } : {}),
       host: deps.hostname().slice(0, 200),
       user: deps.username().slice(0, 200),
       agent: "code-agent",

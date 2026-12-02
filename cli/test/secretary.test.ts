@@ -859,3 +859,163 @@ describe("how-to-get and ask-owner", () => {
     expect(catalog.items[0].how_to_get).toBe("去 https://acme.example/settings/tokens 新建");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Spec grants (ADR-0012)
+// ---------------------------------------------------------------------------
+
+function makeSpecDeps(
+  respond: (url: URL, method: string, body: Record<string, unknown> | undefined) => Response | Promise<Response>,
+) {
+  const context = makeDeps();
+  context.requests.length = 0;
+  context.deps.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method || "GET";
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+    context.requests.push({
+      method,
+      url: url.href,
+      path: `${url.pathname}${url.search}`,
+      body,
+      auth: new Headers(init?.headers).get("Authorization"),
+    });
+    return respond(url, method, body);
+  }) as ClientDeps["fetch"];
+  return context;
+}
+
+describe("spec approve / status", () => {
+  test("parses the approve verb, lowercases the spec, and keeps item/field groups", () => {
+    expect(parseInvocation([
+      "--cwd", "/repo", "spec", "approve", "BROVEN/SECRETARY#25",
+      "--item", "Example API", "password,username",
+      "--item", "Other API", "api_key",
+      "--reason", "无人值守开发一个礼拜的凭据需求",
+    ])).toEqual({
+      action: "spec",
+      cwd: "/repo",
+      specAction: "approve",
+      spec: "broven/secretary#25",
+      items: [
+        { name: "Example API", fields: ["password", "username"] },
+        { name: "Other API", fields: ["api_key"] },
+      ],
+      reason: "无人值守开发一个礼拜的凭据需求",
+      json: false,
+    });
+    expect(parseInvocation([
+      "--cwd", "/repo", "spec", "status", "BROVEN/SECRETARY#25", "--json",
+    ])).toMatchObject({ action: "spec", specAction: "status", spec: "broven/secretary#25", json: true });
+    // No short-form completion: a bare issue number is not a spec reference.
+    expect(() => parseInvocation(["--cwd", "/repo", "spec", "status", "secretary#25"])).toThrow("spec 引用无效");
+    expect(() => parseInvocation(["--cwd", "/repo", "spec", "approve", "owner/repo#0", "--item", "X", "password"]))
+      .toThrow("spec 引用无效");
+    expect(() => parseInvocation(["--cwd", "/repo", "spec", "approve", "owner/repo#1"])).toThrow("--item");
+    expect(() => parseInvocation(["--cwd", "/repo", "spec", "approve", "owner/repo#1", "--item", "X", ""]))
+      .toThrow("字段");
+  });
+
+  test("approve exits 0 on approval and sends the canonical body", async () => {
+    const contextNow = Date.parse("2030-01-01T00:00:00.000Z");
+    const context = makeSpecDeps(() => Response.json({
+      approved: true,
+      expires_at: new Date(contextNow + 7 * 24 * 3600 * 1000).toISOString(),
+    }));
+    expect(await main([
+      "--cwd", "/repo", "spec", "approve", "BROVEN/SECRETARY#25",
+      "--item", "Example API", "password,username",
+      "--reason", "无人值守开发一个礼拜的凭据需求",
+    ], context.deps)).toBe(0);
+    expect(context.requests).toHaveLength(1);
+    expect(context.requests[0]).toMatchObject({
+      method: "POST",
+      path: "/v1/spec-approvals",
+      auth: "Bearer env-token",
+      body: {
+        spec: "broven/secretary#25",
+        reason: "无人值守开发一个礼拜的凭据需求",
+        items: [{ name: "Example API", fields: ["password", "username"] }],
+      },
+    });
+    expect(context.stdout.join("")).toContain("已批准");
+    expect(context.stdout.join("")).toContain("7 天");
+  });
+
+  test("approve exits 1 on denied or timeout", async () => {
+    for (const [reason, marker] of [["denied", "拒绝"], ["timeout", "超时"]] as const) {
+      const context = makeSpecDeps(() => Response.json({ approved: false, reason }));
+      expect(await main([
+      "--cwd", "/repo", "spec", "approve", "BROVEN/SECRETARY#25",
+        "--item", "Example API", "password",
+      ], context.deps)).toBe(1);
+      expect(context.stderr.join("")).toContain(marker);
+    }
+  });
+
+  test("giving up on the wait is exit 75 and points at spec status", async () => {
+    const context = makeSpecDeps(() => {
+      throw Object.assign(new Error("aborted"), { name: "TimeoutError" });
+    });
+    expect(await main([
+      "--cwd", "/repo", "spec", "approve", "BROVEN/SECRETARY#25",
+      "--item", "Example API", "password",
+    ], context.deps)).toBe(75);
+    const stderr = context.stderr.join("");
+    expect(stderr).toContain("spec status");
+    expect(stderr).toContain("仍然有效");
+  });
+
+  test("status --json prints the broker's JSON; without it prints a readable listing", async () => {
+    const view = {
+      spec: "broven/secretary#25",
+      approved: [{
+        item: "Example API",
+        field: "password",
+        expires_at: "2030-01-05T00:00:00.000Z",
+        remaining_seconds: 345_600,
+      }],
+      pending: [{ item: "Other API", field: "password", request_id: uuid(7), deadline: "2030-01-01T00:10:00.000Z" }],
+      denied: [{ item: "Third API", field: "api_key", decided_at: "2030-01-01T00:00:00.000Z" }],
+    };
+    const jsonContext = makeSpecDeps(() => Response.json(view));
+    expect(await main([
+      "--cwd", "/repo", "spec", "status", "BROVEN/SECRETARY#25", "--json",
+    ], jsonContext.deps)).toBe(0);
+    expect(JSON.parse(jsonContext.stdout.join(""))).toEqual(view);
+
+    const humanContext = makeSpecDeps(() => Response.json(view));
+    expect(await main([
+      "--cwd", "/repo", "spec", "status", "broven/secretary#25",
+    ], humanContext.deps)).toBe(0);
+    const text = humanContext.stdout.join("");
+    expect(text).toContain("Example API");
+    expect(text).toContain("password");
+    expect(text).toContain("Other API");
+    expect(text).toContain("Third API");
+    expect(text).toContain("345600");
+  });
+});
+
+describe("SECRETARY_SPEC in exec", () => {
+  test("is lowercased, validated, and carried in the request body", async () => {
+    const context = makeDeps();
+    context.deps.env = { ...context.deps.env, SECRETARY_SPEC: "BROVEN/SECRETARY#25" };
+    expect(await main([
+      "--cwd", "/repo", "exec", "--reason", "给 CI 补一个 release tag",
+      "--item", "Example API", "password=EXAMPLE_TOKEN", "--", "tool",
+    ], context.deps)).toBe(7);
+    expect(context.requests[0].body).toMatchObject({ spec: "broven/secretary#25" });
+  });
+
+  test("an invalid value is a hard error before anything is sent", async () => {
+    const context = makeDeps();
+    context.deps.env = { ...context.deps.env, SECRETARY_SPEC: "开工 infra#30" };
+    expect(await main([
+      "--cwd", "/repo", "exec", "--reason", "给 CI 补一个 release tag",
+      "--item", "Example API", "password=EXAMPLE_TOKEN", "--", "tool",
+    ], context.deps)).toBe(1);
+    expect(context.requests).toHaveLength(0);
+    expect(context.stderr.join("")).toContain("spec 引用无效");
+  });
+});
