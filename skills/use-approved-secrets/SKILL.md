@@ -119,6 +119,37 @@ those items. If they chose a period, re-running (the same or different inline co
 the fast path like any other command; if they chose "this run only", every run asks
 again. `exec` says which happened — do not assume either.
 
+## Spec 授权（无人值守开发）
+
+如果当前任务属于一个 spec（形如 `owner/repo#N`，通常是正在实现的 issue），Owner
+可以只批一次「批准 spec」卡：**7 天内，任何客户端、任何仓库**带着这个 spec 引用
+发来的请求，只要用的是卡上列出的条目和字段，就免审。它覆盖普通命令，也覆盖内联
+代码。spec 引用必须是小写规范形式，不接受 `infra#30` 这类简写。
+
+审查端（Owner 或替你操作的人）用：
+
+```bash
+approved-secret spec approve owner/repo#42 \
+  --item "Acme Prod" password,username --reason "无人值守开发这个 spec 需要"
+approved-secret spec status owner/repo#42 --json
+```
+
+`spec approve` 的退出码：0 已批准，1 被拒绝或超时，75 约 75 秒内没等到决定
+（请求仍在 broker 上挂着）。遇到 75 不要重复提交，轮询 `spec status` 到截止即可。
+
+执行端只需要在环境里带上 spec 引用，**不要**为此再单独发 `spec approve`：
+
+```bash
+SECRETARY_SPEC=owner/repo#42 approved-secret exec --reason "实现 spec 需要跑集成命令" \
+  --item "Acme Prod" password=ACME_PASSWORD -- ./scripts/test
+```
+
+- 只有卡上列出的 `(条目, 字段)` 命中；没列出的字段照常走审批。
+- spec 号由客户端自报、可以伪造，信任级别和仓库字段相同：只把**低风险条目**放进
+  spec 授权，来源不明或高风险的凭据仍然逐次审批。
+- 7 天后自然失效，没有主动吊销按钮，也没有永久 spec 授权。到期后重新 `spec approve`。
+- `SECRETARY_SPEC` 不合法时命令直接失败，不会静默丢弃。
+
 ## Writing
 
 Three verbs. **Every write needs the Owner's approval and never creates a read
