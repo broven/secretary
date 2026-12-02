@@ -87,6 +87,7 @@ async function main(): Promise<void> {
   const specBroker = new SpecBroker({
     vault,
     specs,
+    grants,
     approver,
     approvalTimeoutMs: config.approval_timeout_s * 1000,
     log,

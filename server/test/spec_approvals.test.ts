@@ -15,6 +15,7 @@ import type {
   WriteDecision,
   WriteNote,
 } from "../src/approver.ts";
+import { GrantStore } from "../src/grants.ts";
 import { SpecBroker } from "../src/spec_approvals.ts";
 import { SpecGrantStore } from "../src/spec_grants.ts";
 import type { ResolvedItem, SecretField, Vault } from "../src/vault.ts";
@@ -54,6 +55,7 @@ type Behavior = "approve" | "deny" | "throw";
 class FakeApprover implements Approver {
   cards: SpecApprovalCard[] = [];
   behaviors: Behavior[];
+  beforeDecision?: () => void;
   private readonly now: () => number;
   constructor(behaviors: Behavior[] = [], now: () => number = Date.now) {
     this.behaviors = [...behaviors];
@@ -62,6 +64,7 @@ class FakeApprover implements Approver {
   async requestApproval(_card: ApprovalCard): Promise<ApprovalDecision> { throw new Error("not used"); }
   async requestSpecApproval(card: SpecApprovalCard): Promise<SpecApprovalDecision> {
     this.cards.push(card);
+    this.beforeDecision?.();
     const behavior = this.behaviors.shift() ?? "approve";
     if (behavior === "throw") throw new Error("telegram send failed");
     return behavior === "deny"
@@ -88,7 +91,12 @@ function specBody(requestId = uuid(1), fields: SecretField[] = ["password"]) {
   };
 }
 
-function makeStack(options: { resolveDelayMs?: number; now?: () => number; behaviors?: Behavior[] } = {}) {
+function makeStack(options: {
+  resolveDelayMs?: number;
+  now?: () => number;
+  behaviors?: Behavior[];
+  grants?: GrantStore;
+} = {}) {
   const db = new Database(":memory:");
   const now = options.now ?? Date.now;
   const specs = new SpecGrantStore(db, now);
@@ -97,6 +105,7 @@ function makeStack(options: { resolveDelayMs?: number; now?: () => number; behav
   const broker = new SpecBroker({
     vault,
     specs,
+    grants: options.grants,
     approver,
     approvalTimeoutMs: 60_000,
     now,
@@ -127,9 +136,35 @@ test("a failed card send settles the request instead of leaving it pending", asy
 
   const status = stack.specs.status(SPEC);
   expect(status.pending).toEqual([]);
-  expect(status.denied).toHaveLength(1);
-  expect(status.denied[0]).toMatchObject({ item: ITEM, field: "password" });
-  expect(status.denied[0]!.decided_at).toBeString();
+  // A card that never reached the Owner is not a denial: status behaves as if
+  // the ask had never existed.
+  expect(status.denied).toEqual([]);
+  const row = stack.db.query<{ status: string }, []>(
+    "SELECT status FROM secret_spec_requests",
+  ).get();
+  expect(row?.status).toBe("error");
+});
+
+test("an Item removed while the spec card is pending fails the approval without writing a grant", async () => {
+  const db = new Database(":memory:");
+  const grants = new GrantStore(db);
+  const stack = makeStack({ grants });
+  stack.approver.beforeDecision = () => {
+    // Remove (or any destructive Write) advances the Grant revocation
+    // generation for this unit while the card is still parked.
+    grants.revokeForItem(ITEM_ID);
+  };
+  const { pending } = await stack.broker.prepare(specBody(), CLIENT);
+  await expect(pending).rejects.toThrow("条目在审批期间被删除");
+
+  const status = stack.specs.status(SPEC);
+  expect(status.approved).toEqual([]);
+  expect(status.pending).toEqual([]);
+  expect(status.denied).toEqual([]);
+  const row = stack.db.query<{ status: string }, []>(
+    "SELECT status FROM secret_spec_requests",
+  ).get();
+  expect(row?.status).toBe("error");
 });
 
 test("a grant with less than 2 days left asks for renewal; more than 2 days does not", async () => {

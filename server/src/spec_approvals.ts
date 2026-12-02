@@ -12,6 +12,11 @@ import type {
   SpecApprovalDecision,
 } from "./approver.ts";
 import {
+  GrantRevokedDuringApprovalError,
+  type GrantRevocationSnapshot,
+  type GrantStore,
+} from "./grants.ts";
+import {
   assertSpecReference,
   SpecGrantStore,
   specUnitKey,
@@ -47,6 +52,12 @@ const COMPLETED_RESULT_TTL_MS = 10 * 60 * 1000;
 export type SpecBrokerDeps = {
   vault: Vault;
   specs: SpecGrantStore;
+  /**
+   * Optional in focused tests; production passes the same store the Write path
+   * uses. Its revocation generations are what stops a Remove that lands while
+   * a spec card is parked from writing a grant for a deleted Item/Field.
+   */
+  grants?: GrantStore;
   approver: Approver;
   approvalTimeoutMs: number;
   now?: () => number;
@@ -129,7 +140,9 @@ export function parseSpecApprovalBody(value: unknown): ParsedSpecApproval {
 type Prepared = {
   units: SpecUnit[];
   needed: SpecUnit[];
-  /** Set when every unit is already covered: answer without sending a card. */
+  /** Generations observed before the card went out; checked before saving. */
+  revocationSnapshot?: GrantRevocationSnapshot;
+  /** Set when every unit has enough coverage: answer without sending a card. */
   immediate?: SpecApprovalResult;
 };
 
@@ -230,6 +243,7 @@ export class SpecBroker {
         units.push({ item_id: entry.item_id, item: item.name, field });
       }
     }
+    const revocationSnapshot = this.deps.grants?.snapshotRevocations(units);
     const covered = this.deps.specs.findValid(parsed.spec, units);
     // Two reasons to ask: never covered, or close enough to expiry that an
     // unattended run could outlive the grant. Approving always re-extends to
@@ -243,9 +257,14 @@ export class SpecBroker {
       const earliest = Math.min(
         ...units.map((unit) => Date.parse(covered.get(specUnitKey(unit.item_id, unit.field))!.expires_at)),
       );
-      return { units, needed, immediate: { approved: true, expires_at: new Date(earliest).toISOString() } };
+      return {
+        units,
+        needed,
+        revocationSnapshot,
+        immediate: { approved: true, expires_at: new Date(earliest).toISOString() },
+      };
     }
-    return { units, needed };
+    return { units, needed, revocationSnapshot };
   }
 
   private async waitForDecision(parsed: ParsedSpecApproval, prepared: Prepared): Promise<SpecApprovalResult> {
@@ -287,6 +306,19 @@ export class SpecBroker {
         this.log(`spec ${parsed.spec}: ${decision.reason}`);
         return { approved: false, reason: decision.reason };
       }
+      // A destructive Write may have advanced the generation while the card
+      // was parked. Refuse the whole approval rather than authorize anything
+      // from a snapshot whose Item/Field no longer exists.
+      if (this.deps.grants && prepared.revocationSnapshot) {
+        try {
+          this.deps.grants.assertNotRevoked(prepared.revocationSnapshot, prepared.needed);
+        } catch (error) {
+          if (error instanceof GrantRevokedDuringApprovalError) {
+            throw new RequestError("条目在审批期间被删除", 409);
+          }
+          throw error;
+        }
+      }
       this.deps.specs.save(
         parsed.spec,
         prepared.needed,
@@ -310,9 +342,12 @@ export class SpecBroker {
     } catch (error) {
       if (!settled) {
         try {
+          // Not an Owner decision: a rendering/send/save failure is an
+          // infrastructure outcome, so status treats the ask as never having
+          // happened and older results keep standing.
           this.deps.specs.settleRequest(
             parsed.request_id,
-            "denied",
+            "error",
             new Date(this.now()).toISOString(),
           );
         } catch (settleError) {

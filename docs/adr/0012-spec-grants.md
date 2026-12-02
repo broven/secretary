@@ -37,9 +37,11 @@ Accepted。扩展 ADR-0011（长期授权仍是 Grant 行），保留 ADR-0009 �
   (spec, 条目, 字段) 一行；到期 = 批准时刻 + 7 天。重复批准只延长
   （`MAX`），永远不缩短。
 - `secret_spec_requests(request_id, spec, units_json, status, created_at,
-  deadline, decided_at)`：为 `spec status` 回答 `pending` / `denied`。只有
+  deadline, decided_at)`：`status` 为 `pending` / `approved` / `denied` /
+  `timeout` / `error`，供 `spec status` 回答 `pending` / `denied`。只有
   「还没被现有 spec 授权覆盖」的单元会被记入并送去审批；请求全部已覆盖时直接
-  返回批准，不再发卡。
+  返回批准，不再发卡。`error` 表示这次请求根本没送到 Owner（渲染/发送/写库
+  失败），`spec status` 当它不存在；更早的结果照常显示。
 - `item_name` 入表只是为了让 `spec status` 不依赖 vault 会话和审批历史；匹配
   始终用 `item_id`，改名不改变授权。
 
@@ -56,7 +58,14 @@ Accepted。扩展 ADR-0011（长期授权仍是 Grant 行），保留 ADR-0009 �
   普通审批卡在请求带 spec 时多一行「来自 spec <spec>」。
 - `GET /v1/spec-grants?spec=…`：返回 `approved`（未过期，含
   `remaining_seconds`）、`pending`（含 request_id 与 deadline）、`denied`
-  （最近一次请求被拒或超时、之后没有新批准的单元）。
+  （该单元**最近一次请求**的结果是拒绝或超时；即使旧授权仍然有效也照样列出，
+  这样续签被拒能被调用方看到；之后新的批准会自然清掉它）。超过 deadline 仍
+  停在 pending 的请求（例如 Broker 重启遗留）按 timeout 处理，不进 pending；
+  `error` 行两边都不进。
+
+批准落库前会核对普通 Grant 的 `secret_grant_revocations` generation 快照：
+如果发卡期间发生过 Remove，相关条目/字段的 generation 已变，这次请求整体按
+失败返回，原因「条目在审批期间被删除」，不写入任何 spec 授权。
 
 **匹配是并集，不是替代。** `RequestBroker.execute` 对每个 (item, field) 单元
 分别判断：原有 Grant（exact client 或 all-clients）**或**有效 spec 授权任一覆盖
