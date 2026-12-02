@@ -9,6 +9,8 @@ import type {
   ApprovalDecision,
   Approver,
   SightingCard,
+  SpecApprovalCard,
+  SpecApprovalDecision,
   WriteCard,
   WriteDecision,
   WriteNote,
@@ -39,6 +41,10 @@ export function createAutoApprover(opts: {
     },
     async requestWriteApproval(card: WriteCard): Promise<WriteDecision> {
       log(`WARNING: dev auto-approver enabled — writing to the vault without human review: ${card.kind} ${card.item}`);
+      return { approved: true, decided_by: "dev-auto-approver", decided_at: new Date().toISOString() };
+    },
+    async requestSpecApproval(card: SpecApprovalCard): Promise<SpecApprovalDecision> {
+      log(`WARNING: dev auto-approver enabled — approving spec ${card.spec} without human review: ${card.id}`);
       return { approved: true, decided_by: "dev-auto-approver", decided_at: new Date().toISOString() };
     },
     async notifyWrite(note: WriteNote): Promise<void> {

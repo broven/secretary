@@ -19,6 +19,8 @@ import type {
   Approver,
   GrantListEntry,
   SightingCard,
+  SpecApprovalCard,
+  SpecApprovalDecision,
   WriteCard,
   WriteCardKind,
   WriteDecision,
@@ -145,6 +147,9 @@ function completeValueBlocks(label: string, value: unknown, monospace: boolean):
 export function buildApprovalMessages(card: ApprovalCard): string[] {
   const header = [
     `🔔 <b>${escapeHtml(limit(`密钥使用审批：${card.items.length} 个 Bitwarden 条目 @ ${card.repo || "?"}`, 180))}</b>`,
+    // Where the request says it comes from; escaped like every other
+    // caller-supplied string (ADR-0012).
+    ...(card.spec ? [`来自 spec <code>${escapeHtml(limit(card.spec, FIELD_VALUE_LIMIT))}</code>`] : []),
     // Right under the title, before anything else: this is what a TTL button
     // on an inline card actually hands out (ADR-0009).
     ...(card.inline_shell ? [`⚠️ <b>${escapeHtml(INLINE_GRANT_WARNING)}</b>`] : []),
@@ -196,8 +201,55 @@ export function buildApprovalMessages(card: ApprovalCard): string[] {
   return messages;
 }
 
-const WRITE_CARD_TITLES: Readonly<Record<WriteCardKind, string>> = {
-  create_item: "新建条目",
+/** Top warning on every spec card: what 7 days of approval actually covers. */
+export const SPEC_APPROVAL_WARNING = "含任意内联代码；spec 号可自报，只放低风险条目";
+
+/**
+ * Render a "approve this spec" card COMPLETELY or throw: every Item and every
+ * Field being authorized must be visible, never truncated away. There is no
+ * TTL choice — a spec approval is always 7 days (ADR-0012).
+ */
+export function buildSpecApprovalMessages(card: SpecApprovalCard): string[] {
+  const header = [
+    `🔑 <b>批准 spec</b>`,
+    `<b>spec</b>: <code>${escapeHtml(limit(card.spec, FIELD_VALUE_LIMIT))}</code>`,
+    ...(card.reason ? [escapeHtml(limit(card.reason, 400))] : []),
+    `期限：<b>7 天</b>（批准时刻起，不会自动续期）。`,
+    `⚠️ <b>${escapeHtml(SPEC_APPROVAL_WARNING)}</b>`,
+  ].join("\n");
+  const footer = `<i>审批截止：${escapeHtml(card.expires_at)} · 批准后 7 天内，任意客户端、任意仓库带此 spec 引用使用下列条目/字段均免审。</i>`;
+
+  const blocks: string[] = [];
+  for (const item of card.items) {
+    blocks.push([
+      `<b>${escapeHtml(limit(`条目 · ${item.name}`, 260))}</b>:`,
+      escapeHtml(`字段：${item.fields.join("、")}`),
+    ].join("\n"));
+  }
+
+  const messages: string[] = [];
+  let current = header;
+  const flush = () => {
+    messages.push(current);
+    current = `🔑 <b>${escapeHtml(limit(`批准 spec（续 ${messages.length + 1}）`, 180))}</b>`;
+  };
+  for (const block of blocks) {
+    if (block.length > TELEGRAM_MESSAGE_LIMIT) {
+      throw new Error("spec card cannot be rendered completely; rejecting the request");
+    }
+    if (current.length + 2 + block.length > TELEGRAM_MESSAGE_LIMIT) flush();
+    current += `\n\n${block}`;
+  }
+  if (current.length + 2 + footer.length > TELEGRAM_MESSAGE_LIMIT) flush();
+  current += `\n\n${footer}`;
+  messages.push(current);
+  if (messages.length > MAX_APPROVAL_MESSAGES) {
+    throw new Error("spec card cannot be rendered completely; rejecting the request");
+  }
+  return messages;
+}
+
+const WRITE_CARD_TITLES: Readonly<Record<WriteCardKind, string>> = {  create_item: "新建条目",
   create_field: "新增字段",
   update_value: "改字段值",
   update_rename: "改条目名",
@@ -260,6 +312,14 @@ export function buildWriteKeyboard(callbackToken: string): TelegramInlineKeyboar
   return buttonRows([
     { text: `${actionEmoji("primary")} 确认写入`, callback_data: callbackData(`wr:${callbackToken}:apply`) },
     { text: `${actionEmoji("danger")} 拒绝`, callback_data: callbackData(`wr:${callbackToken}:deny`) },
+  ]);
+}
+
+/** Exactly two answers: approve for 7 days, or refuse. No TTL menu. */
+export function buildSpecKeyboard(callbackToken: string): TelegramInlineKeyboard {
+  return buttonRows([
+    { text: `${actionEmoji("primary")} 批准（7 天）`, callback_data: callbackData(`sp:${callbackToken}:approve`) },
+    { text: `${actionEmoji("danger")} 拒绝`, callback_data: callbackData(`sp:${callbackToken}:deny`) },
   ]);
 }
 
@@ -526,6 +586,9 @@ export function buildApprovalKeyboard(card: ApprovalCard): TelegramInlineKeyboar
 }
 
 export function buildSightingKeyboard(card: SightingCard): TelegramInlineKeyboard {
+  // A spec grant has no active revocation (ADR-0012); a button that cannot
+  // revoke anything would only teach the Owner that these buttons lie.
+  if (card.revocable === false) return { inline_keyboard: [] };
   if (!card.inline_grant) {
     return buttonRows([{
       text: `${actionEmoji("danger")} ${limit("立即吊销这套授权", 48)}`,
@@ -580,6 +643,11 @@ type PendingWrite = {
   resolve: (decision: WriteDecision) => void;
   timer: ReturnType<typeof setTimeout>;
   requestId: string;
+};
+
+type PendingSpec = {
+  resolve: (decision: SpecApprovalDecision) => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
 export type TelegramApproverConfig = {
@@ -640,6 +708,8 @@ export class TelegramApprover implements Approver {
   private readonly pendingWrites = new Map<string, PendingWrite>();
   /** Caller request id -> pending write, used only to reject concurrent reuse. */
   private readonly pendingWriteRequestIds = new Map<string, PendingWrite>();
+  /** Server-generated callback token -> pending spec approval. */
+  private readonly pendingSpecs = new Map<string, PendingSpec>();
   private abortController: AbortController | null = null;
   private offset = 0;
 
@@ -688,6 +758,11 @@ export class TelegramApprover implements Approver {
       this.pendingWrites.delete(token);
     }
     this.pendingWriteRequestIds.clear();
+    for (const [token, entry] of this.pendingSpecs) {
+      clearTimeout(entry.timer);
+      entry.resolve({ approved: false, reason: "timeout" });
+      this.pendingSpecs.delete(token);
+    }
   }
 
   async requestApproval(card: ApprovalCard, timeoutMs: number): Promise<ApprovalDecision> {
@@ -864,6 +939,46 @@ export class TelegramApprover implements Approver {
     return decision;
   }
 
+  /**
+   * A spec approval parks like a write approval: server-generated callback
+   * token (caller ids never ride on buttons), deadline armed before the send,
+   * first decision wins. No TTL menu — approving always means 7 days.
+   */
+  async requestSpecApproval(card: SpecApprovalCard, timeoutMs: number): Promise<SpecApprovalDecision> {
+    const callbackToken = crypto.randomUUID();
+    let entry: PendingSpec;
+    const decision = new Promise<SpecApprovalDecision>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingSpecs.get(callbackToken) === entry) {
+          this.pendingSpecs.delete(callbackToken);
+        }
+        resolve({ approved: false, reason: "timeout" });
+      }, timeoutMs);
+      entry = { resolve, timer };
+      this.pendingSpecs.set(callbackToken, entry);
+    });
+    try {
+      const texts = buildSpecApprovalMessages(card);
+      for (let index = 0; index < texts.length; index++) {
+        // Rings: the request waits on a tap.
+        await this.api("sendMessage", {
+          chat_id: this.chatId,
+          text: texts[index],
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          ...(index === texts.length - 1 ? { reply_markup: buildSpecKeyboard(callbackToken) } : {}),
+        }, AbortSignal.timeout(Math.min(timeoutMs, 30_000)));
+      }
+    } catch (error) {
+      if (this.pendingSpecs.get(callbackToken) === entry!) {
+        clearTimeout(entry!.timer);
+        this.pendingSpecs.delete(callbackToken);
+        throw error;
+      }
+    }
+    return decision;
+  }
+
   async notifyWrite(note: WriteNote): Promise<void> {
     try {
       await this.sendInformational({
@@ -930,6 +1045,8 @@ export class TelegramApprover implements Approver {
 
     if (data.startsWith("ap:")) {
       await this.handleApprovalCallback(data, callbackId, fromId, callback);
+    } else if (data.startsWith("sp:")) {
+      await this.handleSpecCallback(data, callbackId, fromId, callback);
     } else if (data.startsWith("wr:")) {
       await this.handleWriteCallback(data, callbackId, fromId, callback);
     } else if (data.startsWith("rv:")) {
@@ -1044,6 +1161,43 @@ export class TelegramApprover implements Approver {
     this.pending.delete(cardId);
     entry.resolve(decision);
     await this.answerCallback(callbackId, decision.approved ? "已批准" : "已拒绝");
+    await this.removeKeyboard(callback);
+  }
+
+  private async handleSpecCallback(
+    data: string,
+    callbackId: string,
+    fromId: number,
+    callback: TelegramCallbackQuery,
+  ): Promise<void> {
+    // sp:<server token>:<approve|deny>. The token is a fresh UUID, so a stale
+    // card can never resolve a later request.
+    const parts = data.split(":");
+    if (parts.length !== 3) return;
+    const [, callbackToken, actionKey] = parts;
+    const entry = this.pendingSpecs.get(callbackToken);
+    if (!entry) {
+      await this.answerCallback(callbackId, "已处理");
+      return;
+    }
+    if (!this.allowedUserIds.includes(fromId)) {
+      await this.answerCallback(callbackId, "无权审批");
+      return;
+    }
+    if (actionKey !== "approve" && actionKey !== "deny") {
+      // Forged/unknown actions (e.g. a TTL key from an ordinary card) are
+      // refused here; the card stays pending.
+      await this.answerCallback(callbackId, "未知操作");
+      return;
+    }
+    clearTimeout(entry.timer);
+    this.pendingSpecs.delete(callbackToken);
+    entry.resolve(
+      actionKey === "approve"
+        ? { approved: true, decided_by: String(fromId), decided_at: new Date(this.now()).toISOString() }
+        : { approved: false, reason: "denied" },
+    );
+    await this.answerCallback(callbackId, actionKey === "approve" ? "已批准" : "已拒绝");
     await this.removeKeyboard(callback);
   }
 

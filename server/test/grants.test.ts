@@ -22,6 +22,8 @@ import type {
   ApprovalDecision,
   Approver,
   SightingCard,
+  SpecApprovalCard,
+  SpecApprovalDecision,
   WriteCard,
   WriteDecision,
   WriteNote,
@@ -275,6 +277,9 @@ test("a read resolved between destructive revocations cannot save its approved g
     requestApproval(_card: ApprovalCard): Promise<ApprovalDecision> {
       cardDelivered();
       return parked;
+    },
+    async requestSpecApproval(_card: SpecApprovalCard): Promise<SpecApprovalDecision> {
+      throw new Error("not used");
     },
     async notifySighting(_card: SightingCard): Promise<void> {},
     async requestWriteApproval(_card: WriteCard): Promise<WriteDecision> {

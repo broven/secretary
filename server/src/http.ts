@@ -18,6 +18,7 @@ import type { ClientRegistry } from "./clients.ts";
 import { GRANT_PAGE_PATH, type GrantPageHandler } from "./grant_page.ts";
 import { MAX_BODY_BYTES, readBodyLimited, readFormBodyLimited } from "./http_body.ts";
 import { RequestBroker, RequestError } from "./requests.ts";
+import { SpecBroker } from "./spec_approvals.ts";
 import type { Vault } from "./vault.ts";
 import { WriteBroker, WriteError } from "./writes.ts";
 
@@ -25,6 +26,8 @@ export type HttpDeps = {
   clients: ClientRegistry;
   broker: RequestBroker;
   writes: WriteBroker;
+  /** Spec approval/status routes; absent means they answer 404 (test stacks). */
+  specs?: SpecBroker;
   vault: Vault;
   hostname: string;
   port: number;
@@ -277,6 +280,38 @@ export function startHttpServer(deps: HttpDeps) {
         } catch (error) {
           if (error instanceof WriteError) return json(error.status, { error: error.message });
           log(`write rejected: ${error instanceof Error ? error.message : String(error)}`);
+          return json(500, { error: "internal error" });
+        }
+        srv.timeout(request, 0);
+        return longPollResponse(pending, log, deps.approvalTimeoutMs
+          ? { [APPROVAL_TIMEOUT_HEADER]: String(Math.ceil(deps.approvalTimeoutMs / 1000)) }
+          : {});
+      }
+
+      if (url.pathname === "/v1/spec-grants" && request.method === "GET") {
+        if (!deps.specs) return json(404, { error: "not found" });
+        try {
+          return json(200, deps.specs.status(url.searchParams.get("spec")));
+        } catch (error) {
+          if (error instanceof RequestError) return json(error.status, { error: error.message });
+          log(`spec status failed: ${error instanceof Error ? error.message : String(error)}`);
+          return json(500, { error: "internal error" });
+        }
+      }
+
+      if (url.pathname === "/v1/spec-approvals" && request.method === "POST") {
+        if (!deps.specs) return json(404, { error: "not found" });
+        const body = await readJsonBody(request);
+        if ("error" in body) return json(body.status, { error: body.error }, body.close === true);
+        let pending: Promise<unknown>;
+        try {
+          // Parsing, vault resolution and the covered-set check happen before
+          // the long poll starts, so a bad spec, unknown Item, or unknown Field
+          // is a real 4xx rather than an in-band error (ADR-0012).
+          pending = (await deps.specs.prepare(body.value, client)).pending;
+        } catch (error) {
+          if (error instanceof RequestError) return json(error.status, { error: error.message });
+          log(`spec approval rejected: ${error instanceof Error ? error.message : String(error)}`);
           return json(500, { error: "internal error" });
         }
         srv.timeout(request, 0);

@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import type { ApprovalCard, GrantListEntry, SightingCard, WriteCard } from "../src/approver.ts";
+import type {
+  ApprovalCard,
+  GrantListEntry,
+  SightingCard,
+  SpecApprovalCard,
+  WriteCard,
+} from "../src/approver.ts";
 import {
   buildApprovalMessages,
   buildGrantsPage,
+  buildSpecApprovalMessages,
   buildWriteMessages,
   GRANTS_PAGE_SIZE,
   TELEGRAM_MESSAGE_LIMIT,
@@ -88,6 +95,20 @@ function makeCard(overrides: Partial<ApprovalCard> = {}): ApprovalCard {
     user: "randy",
     agent: "claude-code",
     client_name: "client-abc",
+    expires_at: new Date(Date.now() + 300_000).toISOString(),
+    ...overrides,
+  };
+}
+
+function makeSpecCard(overrides: Partial<SpecApprovalCard> = {}): SpecApprovalCard {
+  return {
+    id: crypto.randomUUID(),
+    spec: "broven/secretary#25",
+    reason: "unattended development for the next week",
+    items: [
+      { name: "Registry Token", fields: ["password"] },
+      { name: "CI User", fields: ["username", "api_key"] },
+    ],
     expires_at: new Date(Date.now() + 300_000).toISOString(),
     ...overrides,
   };
@@ -788,4 +809,99 @@ test("a write record is sent silently: it asks nothing of the Owner", async () =
   });
   expect(fake.sentMessages).toHaveLength(1);
   expect(fake.sentMessages[0].disable_notification).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// Spec approval cards (ADR-0012)
+// ---------------------------------------------------------------------------
+
+test("the spec approval card shows the spec, every item/field, the 7-day term and exactly two buttons", async () => {
+  const card = makeSpecCard();
+  const decision = approver.requestSpecApproval(card, 5000);
+  await waitFor(() => fake.sentMessages.length === 1);
+
+  const message = fake.sentMessages[0];
+  expect(message.text).toContain("批准 spec");
+  expect(message.text).toContain("broven/secretary#25");
+  expect(message.text).toContain("Registry Token");
+  expect(message.text).toContain("CI User");
+  expect(message.text).toContain("password");
+  expect(message.text).toContain("username");
+  expect(message.text).toContain("api_key");
+  expect(message.text).toContain("7 天");
+  expect(message.text).toContain("含任意内联代码");
+  expect(message.text).toContain("spec 号可自报");
+  // It rings: the request waits on a tap.
+  expect(message.disable_notification).toBeUndefined();
+
+  const buttons = keyboardButtons(0);
+  expect(buttons).toHaveLength(2);
+  expect(buttons.map((button) => button.text)).toEqual([
+    "✅ 批准（7 天）",
+    "❌ 拒绝",
+  ]);
+  for (const button of buttons) {
+    expect(button.callback_data.startsWith("sp:")).toBe(true);
+    expect(button.callback_data.endsWith(":approve") || button.callback_data.endsWith(":deny")).toBe(true);
+    expect(new TextEncoder().encode(button.callback_data).length).toBeLessThanOrEqual(64);
+  }
+
+  fake.pressButton(buttons[0].callback_data, ALLOWED_USER);
+  const result = await decision;
+  expect(result).toMatchObject({ approved: true, decided_by: String(ALLOWED_USER) });
+  expect(Date.parse((result as { decided_at: string }).decided_at)).toBeGreaterThan(Date.now() - 5_000);
+});
+
+test("a spec card denial resolves denied", async () => {
+  const card = makeSpecCard();
+  const decision = approver.requestSpecApproval(card, 5000);
+  await waitFor(() => fake.sentMessages.length === 1);
+  fake.pressButton(keyboardButtons(0)[1].callback_data, ALLOWED_USER);
+  await expect(decision).resolves.toEqual({ approved: false, reason: "denied" });
+});
+
+test("a forged spec action is refused and leaves the card pending", async () => {
+  const card = makeSpecCard();
+  const decision = approver.requestSpecApproval(card, 5000);
+  await waitFor(() => fake.sentMessages.length === 1);
+  const token = keyboardButtons(0)[0].callback_data.split(":")[1];
+  fake.pressButton(`sp:${token}:approve_permanent`, ALLOWED_USER);
+  await waitFor(() => fake.answeredCallbacks.length === 1);
+  expect(fake.answeredCallbacks[0].text).toBe("未知操作");
+  fake.pressButton(`sp:${token}:deny`, ALLOWED_USER);
+  await expect(decision).resolves.toEqual({ approved: false, reason: "denied" });
+});
+
+test("a stranger cannot approve a spec card", async () => {
+  const card = makeSpecCard();
+  const decision = approver.requestSpecApproval(card, 5000);
+  await waitFor(() => fake.sentMessages.length === 1);
+  fake.pressButton(keyboardButtons(0)[0].callback_data, OTHER_USER);
+  await waitFor(() => fake.answeredCallbacks.length === 1);
+  expect(fake.answeredCallbacks[0].text).toBe("无权审批");
+  fake.pressButton(keyboardButtons(0)[1].callback_data, ALLOWED_USER);
+  await expect(decision).resolves.toEqual({ approved: false, reason: "denied" });
+});
+
+test("an ordinary approval card carries a '来自 spec' line when the request names one", async () => {
+  const card = makeCard({ spec: "acme/repo#7<&" });
+  const texts = buildApprovalMessages(card);
+  expect(texts[0]).toContain("来自 spec");
+  expect(texts[0]).toContain("acme/repo#7&lt;&amp;");
+  // A request without a spec keeps the old card.
+  expect(buildApprovalMessages(makeCard())[0]).not.toContain("来自 spec");
+});
+
+test("the spec card renders every field completely, or throws instead of hiding one", () => {
+  const card = makeSpecCard({
+    items: Array.from({ length: 10 }, (_, index) => ({
+      name: `Item ${index}`,
+      fields: Array.from({ length: 6 }, (_, field) => `field_${index}_${field}`),
+    })),
+  });
+  const text = buildSpecApprovalMessages(card).join("\n");
+  for (let index = 0; index < 10; index++) {
+    expect(text).toContain(`Item ${index}`);
+    for (let field = 0; field < 6; field++) expect(text).toContain(`field_${index}_${field}`);
+  }
 });

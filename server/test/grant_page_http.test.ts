@@ -10,6 +10,8 @@ import type {
   ApprovalDecision,
   Approver,
   SightingCard,
+  SpecApprovalCard,
+  SpecApprovalDecision,
   WriteCard,
   WriteDecision,
   WriteNote,
@@ -60,6 +62,9 @@ class FakeApprover implements Approver {
   notes: WriteNote[] = [];
   async requestApproval(_card: ApprovalCard): Promise<ApprovalDecision> {
     throw new Error("the page must not ask for an approval");
+  }
+  async requestSpecApproval(_card: SpecApprovalCard): Promise<SpecApprovalDecision> {
+    throw new Error("not used");
   }
   async notifySighting(_card: SightingCard): Promise<void> {}
   async requestWriteApproval(_card: WriteCard): Promise<WriteDecision> {

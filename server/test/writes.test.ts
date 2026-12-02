@@ -8,6 +8,8 @@ import type {
   ApprovalDecision,
   Approver,
   SightingCard,
+  SpecApprovalCard,
+  SpecApprovalDecision,
   WriteCard,
   WriteDecision,
   WriteNote,
@@ -76,6 +78,9 @@ class FakeApprover implements Approver {
   decision: WriteDecision = { approved: true, decided_by: "owner", decided_at: "2030-01-01T00:00:00.000Z" };
   beforeDecision?: () => void | Promise<void>;
   async requestApproval(_card: ApprovalCard): Promise<ApprovalDecision> {
+    throw new Error("not used");
+  }
+  async requestSpecApproval(_card: SpecApprovalCard): Promise<SpecApprovalDecision> {
     throw new Error("not used");
   }
   async notifySighting(_card: SightingCard): Promise<void> {}

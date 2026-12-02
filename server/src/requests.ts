@@ -16,6 +16,12 @@ import {
   type SecretGrantIdentity,
   type SecretGrantUnit,
 } from "./grants.ts";
+import {
+  specSightingUnitKey,
+  specUnitKey,
+  type SpecGrant,
+  type SpecGrantStore,
+} from "./spec_grants.ts";
 import type { RequestBody, RequestResult, SecretField, WireBinding, WireItemRequest } from "./types.ts";
 import {
   ENV_NAME,
@@ -24,6 +30,7 @@ import {
   MAX_ARGV_ENTRIES,
   MAX_ARGV_ENTRY_LENGTH,
   MAX_ITEMS_PER_REQUEST,
+  isSpecReference,
   MAX_REASON_LENGTH,
   MIN_REASON_LENGTH,
   secretGrantTtlHours,
@@ -211,6 +218,8 @@ export type ParsedRequest = {
   command_argv: string[];
   items: WireItemRequest[];
   client_public_key_jwk: JsonWebKey;
+  /** Canonical lowercase `owner/repo#N`, when the request names a spec. */
+  spec?: string;
   client_id?: string;
 };
 
@@ -229,6 +238,13 @@ export function parseRequestBody(value: unknown): ParsedRequest {
     command_argv: parseCommandArgv(body.command_argv),
     items: parseItems(body.items),
     client_public_key_jwk: parseClientPublicKeyJwk(body.client_public_key_jwk),
+    // The Broker accepts only the canonical lowercase form; the CLI lowercases
+    // user input. An invalid reference is a 400, never a silent drop.
+    ...(body.spec === undefined
+      ? {}
+      : isSpecReference(body.spec)
+        ? { spec: body.spec }
+        : (() => { throw new RequestError("spec must be lowercase owner/repo#N"); })()),
     client_id: body.client_id === undefined ? undefined : assertShortText(body.client_id, "client_id", 128, true),
   };
 }
@@ -257,6 +273,8 @@ export type AuthedClient = { client_id: string; name: string };
 export type BrokerDeps = {
   vault: Vault;
   grants: GrantStore;
+  /** Optional so tests of the Grant-only path need not stand up the store. */
+  specs?: SpecGrantStore;
   approver: Approver;
   approvalTimeoutMs: number;
   now?: () => number;
@@ -346,27 +364,76 @@ export class RequestBroker {
     // immediately after vault resolution. A destructive Write can advance a
     // generation while this Request is parked for Approval.
     const revocationSnapshot = this.deps.grants.snapshotRevocations(units);
-    const grantKeys = units.map((unit) => secretGrantKey(identity, unit));
     const cardItems: ApprovalCardItem[] = request.items.map((item) => ({
       name: item.name,
       description: resolvedByName.get(item.name)!.description || undefined,
       bindings: item.bindings,
     }));
+    const namesByItemId = new Map(
+      request.items.map((item) => [resolvedByName.get(item.name)!.item_id, item.name]),
+    );
 
-    // Fast path. Inline code is covered only by inline permission; an
-    // ordinary command by either kind (grantCoverageExpiry). A request is
-    // covered by an exact-client row or an all-clients row; when both would
-    // cover it, the one that lasts longer wins (pickCoveredGrant).
+    // Fast path. A Grant covers by exact client or all clients, and inline code
+    // needs its inline expiry while an ordinary command may use either. A Spec
+    // grant covers every Client and every repo, inline code included — the
+    // union of both sources is the authorization set (ADR-0012).
     const exactKeys = units.map((unit) => secretGrantKey(identity, unit));
     const active = this.deps.grants.findActiveForRequest(identity, units, inlineShell);
-    const covered = units.map((_, index) => {
+    const specGrants: Map<string, SpecGrant> = request.spec && this.deps.specs
+      ? this.deps.specs.findValid(request.spec, units.map((unit) => ({
+        item_id: unit.item_id,
+        item: namesByItemId.get(unit.item_id) ?? unit.item_id,
+        field: unit.field,
+      })))
+      : new Map();
+    type CoveredHit = {
+      kind: "grant" | "spec";
+      until: number;
+      ttl: ApprovalTtl;
+      approval_id: string;
+      decided_by?: string;
+      decided_at?: string;
+      /** Feeds the Sighting key set; Grant rows use their real key. */
+      sighting_key: string;
+      grant?: SecretGrant;
+    };
+    const covered: Array<CoveredHit | null> = units.map((unit, index) => {
       const grant = active.get(exactKeys[index]);
-      if (!grant) return null;
-      const until = grantCoverageExpiry(grant, inlineShell, this.now());
-      return until === null ? null : { grant, until };
+      if (grant) {
+        const until = grantCoverageExpiry(grant, inlineShell, this.now());
+        if (until !== null) {
+          return {
+            kind: "grant",
+            until,
+            ttl: effectiveGrantTtl(grant, inlineShell),
+            approval_id: grant.approval_id,
+            decided_by: grant.decided_by,
+            decided_at: grant.decided_at,
+            sighting_key: grant.grant_key,
+            grant,
+          };
+        }
+      }
+      const specGrant = request.spec ? specGrants.get(specUnitKey(unit.item_id, unit.field)) : undefined;
+      if (specGrant && request.spec) {
+        const until = Date.parse(specGrant.expires_at);
+        if (until > this.now()) {
+          return {
+            kind: "spec",
+            until,
+            // A spec approval is a 7-day scope; it is never permanent.
+            ttl: "7d",
+            approval_id: specGrant.approval_id,
+            decided_by: specGrant.decided_by,
+            decided_at: specGrant.decided_at,
+            sighting_key: specSightingUnitKey(request.spec, unit),
+          };
+        }
+      }
+      return null;
     });
     if (covered.every((hit) => hit !== null)) {
-      const hits = covered as Array<{ grant: SecretGrant; until: number }>;
+      const hits = covered as CoveredHit[];
       // The reuse window ends when the earliest unit expires — after that the
       // set no longer hits. A permanent unit contributes the sentinel.
       const expiresAtMs = Math.min(...hits.map((hit) => hit.until));
@@ -375,11 +442,15 @@ export class RequestBroker {
         : new Date(expiresAtMs).toISOString();
       // The effective coverage window decides the TTL label: the earliest
       // expiring unit is the one that bounds this request.
-      const ttl = hits
-        .map((hit) => ({ until: hit.until, ttl: effectiveGrantTtl(hit.grant, inlineShell) }))
-        .sort((a, b) => a.until - b.until)[0].ttl;
-      const hitKeys = hits.map((hit) => hit.grant.grant_key);
-      const sighting = this.deps.grants.recordSighting(identity, commandHash, hitKeys);
+      const ttl = [...hits].sort((a, b) => a.until - b.until)[0].ttl;
+      const grantHits = hits.filter((hit) => hit.kind === "grant");
+      const hitKeys = grantHits.map((hit) => hit.grant!.grant_key);
+      const specHit = hits.some((hit) => hit.kind === "spec");
+      const sighting = this.deps.grants.recordSighting(
+        identity,
+        commandHash,
+        hits.map((hit) => hit.sighting_key),
+      );
       if (!sighting.seen_before) {
         const card: SightingCard = {
           id: request.request_id,
@@ -388,7 +459,7 @@ export class RequestBroker {
           inline_shell: inlineShell,
           // Offer "revoke only the inline part" whenever there is one to revoke,
           // even when this particular command was an ordinary one.
-          inline_grant: hits.some((hit) => grantCoverageExpiry(hit.grant, true, this.now()) !== null),
+          inline_grant: grantHits.some((hit) => grantCoverageExpiry(hit.grant!, true, this.now()) !== null),
           items: cardItems,
           repo: request.repo,
           host: request.host,
@@ -397,13 +468,18 @@ export class RequestBroker {
           client_name: client.name,
           expires_at: expiresAtMs === PERMANENT_COVERAGE_MS ? "永久" : new Date(expiresAtMs).toISOString(),
           grant_keys: hitKeys,
+          // Spec grants have no active revocation; a button that cannot revoke
+          // anything is worse than none (ADR-0012).
+          revocable: hitKeys.length > 0,
         };
         // Persist the revoke-button mapping BEFORE the notification goes
         // out, so the button resolves even across a broker restart.
-        try {
-          this.deps.grants.saveRevokeHandle(request.request_id, hitKeys);
-        } catch (error) {
-          this.log(`saving revoke handle failed: ${error instanceof Error ? error.message : String(error)}`);
+        if (hitKeys.length > 0) {
+          try {
+            this.deps.grants.saveRevokeHandle(request.request_id, hitKeys);
+          } catch (error) {
+            this.log(`saving revoke handle failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
         // Fire and forget: a Sighting informs, it never gates delivery.
         void this.deps.approver.notifySighting(card).catch((error) => {
@@ -411,15 +487,18 @@ export class RequestBroker {
         });
       }
       const envelope = await this.encryptForRequest(request, units);
-      this.log(`request ${request.request_id}: fast path (${client.name} @ ${request.repo}${inlineShell ? ", inline shell" : ""})`);
+      this.log(
+        `request ${request.request_id}: fast path (${client.name} @ ${request.repo}` +
+        `${inlineShell ? ", inline shell" : ""}${specHit ? `, spec grant ${request.spec}` : ""})`,
+      );
       return {
         approved: true,
         ttl,
         expires_at: expiresAt,
-        lease_id: hits[0].grant.approval_id,
+        lease_id: hits[0].approval_id,
         grant_reused: true,
-        decided_by: hits[0].grant.decided_by,
-        decided_at: hits[0].grant.decided_at,
+        decided_by: hits[0].decided_by,
+        decided_at: hits[0].decided_at,
         credential_envelope: envelope,
       };
     }
@@ -438,6 +517,7 @@ export class RequestBroker {
       agent: request.agent || undefined,
       client_name: client.name,
       expires_at: new Date(this.now() + timeoutMs).toISOString(),
+      ...(request.spec ? { spec: request.spec } : {}),
     };
     this.log(`request ${request.request_id}: awaiting approval (${client.name} @ ${request.repo}${inlineShell ? ", inline shell" : ""})`);
     const decision = await this.deps.approver.requestApproval(card, timeoutMs);
