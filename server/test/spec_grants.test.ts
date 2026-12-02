@@ -66,3 +66,70 @@ test("a later approval clears the denial even when the denied row has a larger i
   // unit is simply not denied; it also is not "approved" without a grant row.
   expect(store.status(SPEC).denied).toEqual([]);
 });
+
+test("a denial after an active approval appears in both approved and denied", () => {
+  const { store } = makeStore();
+  const approval = "00000000-0000-4000-8000-000000000007";
+  store.save(SPEC, [UNIT], approval, "owner", new Date(NOW).toISOString());
+  const renewal = "00000000-0000-4000-8000-000000000008";
+  store.recordRequest(renewal, SPEC, [UNIT], DEADLINE);
+  store.settleRequest(renewal, "denied", new Date(NOW + 1).toISOString());
+
+  const status = store.status(SPEC);
+  // The old grant is still live (renewal was refused), but the latest Ask was
+  // denied: both facts are true and both are reported.
+  expect(status.approved).toHaveLength(1);
+  expect(status.denied).toEqual([{
+    item: ITEM,
+    field: "password",
+    decided_at: new Date(NOW + 1).toISOString(),
+  }]);
+});
+
+test("a pending ask past its deadline is reported as timeout, not pending", () => {
+  const { db, store } = makeStore();
+  const stale = "00000000-0000-4000-8000-000000000009";
+  store.recordRequest(stale, SPEC, [UNIT], NOW - 1_000);
+
+  // A Broker restart leaves the row exactly like this: still pending, deadline
+  // long gone. The next status read must treat it as a timeout.
+  const restarted = new SpecGrantStore(db, () => NOW);
+  const status = restarted.status(SPEC);
+  expect(status.pending).toEqual([]);
+  expect(status.denied).toEqual([{
+    item: ITEM,
+    field: "password",
+    decided_at: new Date(NOW - 1_000).toISOString(),
+  }]);
+});
+
+test("an error status is invisible, and an older denial still counts", () => {
+  const { store } = makeStore();
+  const denied = "00000000-0000-4000-8000-000000000010";
+  const failed = "00000000-0000-4000-8000-000000000011";
+  store.recordRequest(denied, SPEC, [UNIT], DEADLINE);
+  store.settleRequest(denied, "denied", new Date(NOW).toISOString());
+  store.recordRequest(failed, SPEC, [UNIT], DEADLINE);
+  // A card-send/approval-write failure is not an Owner decision: status must
+  // behave as if this ask never existed, so the earlier denial still shows.
+  store.settleRequest(failed, "error", new Date(NOW + 1).toISOString());
+
+  const status = store.status(SPEC);
+  expect(status.pending).toEqual([]);
+  expect(status.denied).toEqual([{
+    item: ITEM,
+    field: "password",
+    decided_at: new Date(NOW).toISOString(),
+  }]);
+});
+
+test("a live pending ask still suppresses a denial; an expired one does not", () => {
+  const { store } = makeStore();
+  const denied = "00000000-0000-4000-8000-000000000012";
+  store.recordRequest(denied, SPEC, [UNIT], DEADLINE);
+  store.settleRequest(denied, "denied", new Date(NOW).toISOString());
+  const live = "00000000-0000-4000-8000-000000000013";
+  store.recordRequest(live, SPEC, [UNIT], NOW + 60_000);
+  expect(store.status(SPEC).denied).toEqual([]);
+  expect(store.status(SPEC).pending).toHaveLength(1);
+});

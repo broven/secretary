@@ -47,7 +47,7 @@ export type SpecGrant = {
   created_at: string;
 };
 
-export type SpecRequestStatus = "pending" | "approved" | "denied" | "timeout";
+export type SpecRequestStatus = "pending" | "approved" | "denied" | "timeout" | "error";
 
 type SpecGrantRow = {
   spec: string;
@@ -304,9 +304,13 @@ export class SpecGrantStore {
     );
   }
 
-  settleRequest(requestId: string, status: Exclude<SpecRequestStatus, "pending">, decidedAt?: string): void {
+  settleRequest(
+    requestId: string,
+    status: Exclude<SpecRequestStatus, "pending">,
+    decidedAt?: string,
+  ): void {
     if (typeof requestId !== "string" || !UUID.test(requestId)) throw new Error("invalid request_id");
-    if (status !== "approved" && status !== "denied" && status !== "timeout") {
+    if (status !== "approved" && status !== "denied" && status !== "timeout" && status !== "error") {
       throw new Error("invalid spec request status");
     }
     this.db.run(
@@ -351,34 +355,43 @@ export class SpecGrantStore {
       }
     }
 
-    // "Newest request per unit" must follow insertion order. created_at is only
+    // "Newest request per unit" follows insertion order. created_at is only
     // millisecond-granular, and request ids are random UUIDs, so ordering by
     // (created_at, request_id) can pick an arbitrary row from the same
     // millisecond. rowid is the ledger's monotonic insert order.
     const requestRows = this.db.query<SpecRequestRow, [string]>(
       `SELECT * FROM ${SPEC_REQUEST_TABLE} WHERE spec = ? ORDER BY rowid DESC`,
     ).all(reference);
-    // An ask that is still parked is not a denial, no matter how old it is
-    // relative to a later failed ask.
-    for (const row of requestRows) {
-      if (row.status !== "pending") continue;
-      for (const unit of parseUnits(row.units_json)) {
-        pendingKeys.add(specUnitKey(unit.item_id, unit.field));
-      }
-    }
+
+    // A denial is the answer of the unit's LATEST ask, even when an older
+    // approval is still live: a refused renewal must be visible to the caller
+    // alongside the old grant. A live pending ask still suppresses it; a
+    // pending ask past its deadline is a timeout and is handled below. Error
+    // rows are invisible (the ask never reached the Owner), so an older result
+    // is allowed to win.
     const denied: SpecGrantView["denied"] = [];
     const seen = new Set<string>();
     for (const row of requestRows) {
+      if (row.status === "error") continue;
+      const expiredPending = row.status === "pending" && row.deadline <= nowMs;
       for (const unit of parseUnits(row.units_json)) {
         const key = specUnitKey(unit.item_id, unit.field);
-        if (seen.has(key) || approvedKeys.has(key) || pendingKeys.has(key)) continue;
+        if (seen.has(key) || pendingKeys.has(key)) continue;
         seen.add(key);
-        if (row.status !== "denied" && row.status !== "timeout") continue;
-        denied.push({
-          item: unit.item,
-          field: unit.field,
-          decided_at: row.decided_at ?? new Date(row.created_at).toISOString(),
-        });
+        if (row.status === "denied" || row.status === "timeout") {
+          denied.push({
+            item: unit.item,
+            field: unit.field,
+            decided_at: row.decided_at ?? new Date(row.created_at).toISOString(),
+          });
+        } else if (expiredPending) {
+          denied.push({
+            item: unit.item,
+            field: unit.field,
+            // It ended when its deadline passed, not when we noticed.
+            decided_at: new Date(row.deadline).toISOString(),
+          });
+        }
       }
     }
 

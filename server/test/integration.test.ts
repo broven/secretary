@@ -144,6 +144,7 @@ async function startStack(options: { approvalTimeoutMs?: number; vaultResolveDel
   const specBroker = new SpecBroker({
     vault,
     specs,
+    grants,
     approver,
     approvalTimeoutMs: options.approvalTimeoutMs ?? 5_000,
     log: () => {},
@@ -1255,6 +1256,43 @@ describe("broker integration (fake telegram + fake vault)", () => {
     expect(a.body.approved).toBe(true);
     expect(b.body.approved).toBe(true);
     expect(stack.telegram.sentMessages).toHaveLength(1);
+  }, 20_000);
+
+  test("a denied renewal shows in both approved (old grant) and denied, until the next approval", async () => {
+    const stack = await startStack();
+    const initial = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 1);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":approve"), OWNER);
+    expect((await initial).body.approved).toBe(true);
+
+    // Age the grant to one day left: the next ask is a renewal, not a fresh
+    // grant, and a refusal must not hide the still-live old authorization.
+    stack.db.run(
+      "UPDATE secret_spec_grants SET expires_at = ? WHERE spec = ?",
+      [Date.now() + 24 * 60 * 60 * 1000, SPEC],
+    );
+    const renewal = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 2);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 1, ":deny"), OWNER);
+    expect((await renewal).body).toEqual({ approved: false, reason: "denied" });
+
+    const deniedStatus = await getSpecStatus(stack, SPEC);
+    expect(deniedStatus.body.approved).toHaveLength(1);
+    expect(deniedStatus.body.approved[0]).toMatchObject({ item: "Example API", field: "password" });
+    expect(deniedStatus.body.approved[0].remaining_seconds).toBeGreaterThan(85_000);
+    expect(deniedStatus.body.approved[0].remaining_seconds).toBeLessThanOrEqual(86_400);
+    expect(deniedStatus.body.denied).toEqual([
+      expect.objectContaining({ item: "Example API", field: "password" }),
+    ]);
+
+    // A later approval becomes the latest Ask, so the denial clears.
+    const retried = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 3);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 2, ":approve"), OWNER);
+    expect((await retried).body.approved).toBe(true);
+    const approvedStatus = await getSpecStatus(stack, SPEC);
+    expect(approvedStatus.body.denied).toEqual([]);
+    expect(approvedStatus.body.approved[0].remaining_seconds).toBeGreaterThan(6.9 * 24 * 3600);
   }, 20_000);
 
   test("invalid specs and unknown items/fields are 400s", async () => {
