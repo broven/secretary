@@ -117,9 +117,12 @@ warning on its card that it does.
 
 The spec reference is client-reported and forgeable, exactly like Repo; it is a
 statement of intent, not an identity. Only low-risk Items belong in one. A spec
-grant expires naturally and has no active revocation; the Approver never gets a
-revoke button for it. `spec status` lists what it covers, while `spec approve`
-creates it through a two-button card (ADR-0012).
+grant expires naturally and has no revoke surface of its own; a unit with under
+two days left is asked again (and re-extended to seven days), and deleting an
+Item or Field through Remove also deletes the spec grants pointing at it. The
+Approver never gets a revoke button for a spec-only Sighting. `spec status` lists
+what it covers, while `spec approve` creates it through a two-button card
+(ADR-0012).
 
 ## Repo
 

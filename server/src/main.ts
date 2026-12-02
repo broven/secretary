@@ -95,6 +95,7 @@ async function main(): Promise<void> {
   const writes = new WriteBroker({
     vault,
     grants,
+    specs,
     approver,
     placement: config.vault_placement,
     approvalTimeoutMs: config.approval_timeout_s * 1000,
