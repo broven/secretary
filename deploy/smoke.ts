@@ -39,6 +39,9 @@ const EMAIL = "secretary-smoke@example.com";
 const MASTER_PASSWORD = "smoke-master-password-1";
 const ITEM_NAME = "Smoke Test Item";
 const SECRET_VALUE = "smoke-secret-value-8d3f";
+/** A second Item the spec does NOT list, for the whole-item scenario. */
+const OTHER_ITEM_NAME = "Smoke Other Item";
+const OTHER_SECRET_VALUE = "other-smoke-value-9f2c";
 const BW_PATH = "/usr/local/bin/bw";
 
 function log(message: string) {
@@ -179,6 +182,17 @@ async function main() {
       username: "smoke-user",
       itemPassword: SECRET_VALUE,
       appDataDir: mkdtempSync(join(scratch, "bw-")),
+      tlsCaFile: CA_FILE,
+    });
+    await createLoginItemWithBw({
+      bwPath: BW_PATH,
+      baseUrl: vaultwardenUrl,
+      email: EMAIL,
+      password: MASTER_PASSWORD,
+      itemName: OTHER_ITEM_NAME,
+      username: "other-user",
+      itemPassword: OTHER_SECRET_VALUE,
+      appDataDir: mkdtempSync(join(scratch, "bw-other-")),
       tlsCaFile: CA_FILE,
     });
     writeFileSync(join(DEPLOY, "secrets", "bw_clientid"), apiKey.client_id, { mode: 0o600 });
@@ -463,6 +477,35 @@ async function main() {
     }
     log("  （卡片文字「来自 spec」由 server/test/integration.test.ts 的 containment 测试覆盖；auto-approver 不渲染卡片）");
     log("SMOKE PASSED: S4. an unlisted field (username) went through approval despite SECRETARY_SPEC");
+
+    log("scenario S4b: a whole item the spec never listed still asks, and the approval card carries the spec");
+    const otherItem = await run([
+      join(REPO_ROOT, "cli", "scripts", "secretary"),
+      "exec", "--reason", "spec must not cover an item it never listed",
+      "--item", OTHER_ITEM_NAME, "password=SMOKE_OTHER",
+      "--", "sh", "-c", 'printf %s "$SMOKE_OTHER"',
+    ], { env: specEnv, cwd: specRepo });
+    if (otherItem.exitCode !== 0) throw new Error(`unlisted-item exec failed: ${otherItem.stderr}`);
+    if (otherItem.stdout !== OTHER_SECRET_VALUE) {
+      throw new Error(`unlisted-item exec child env mismatch: got ${JSON.stringify(otherItem.stdout)}`);
+    }
+    if (otherItem.stderr.includes("本次命中已有授权")) {
+      throw new Error(`an unlisted item must not reuse the spec grant; stderr: ${otherItem.stderr}`);
+    }
+    // The auto-approver does not render Telegram, so observe the card object it
+    // received: the dev log line names the item and the spec the card carried.
+    const brokerLogs = await run([...COMPOSE, "logs", "--no-color", "broker"], { env: composeEnv });
+    const brokerLogOutput = `${brokerLogs.stdout}\n${brokerLogs.stderr}`;
+    const cardEvidence = brokerLogOutput.split("\n").find((line) =>
+      line.includes("dev auto-approver") &&
+      line.includes(`items=${OTHER_ITEM_NAME}`) &&
+      line.includes(`spec=${specReference}`)
+    );
+    if (!cardEvidence) {
+      throw new Error(`no auto-approver log proving the card carried the spec:\n${brokerLogOutput}`);
+    }
+    log(`  ${cardEvidence.trim()}`);
+    log("SMOKE PASSED: S4b. an unlisted whole item went through approval and its card carried the spec");
 
     log("scenario S5: push the spec grant's expiry into the past; the S2 call must ask again");
     const expiryScript = [
