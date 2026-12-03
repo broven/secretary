@@ -62,7 +62,9 @@ Accepted。扩展 ADR-0011（长期授权仍是 Grant 行），保留 ADR-0009 �
   这样续签被拒能被调用方看到；之后新的批准会自然清掉它。`approved` 与
   `pending` 可以同时出现：旧授权仍然有效，同时有一个续签请求在等。超过 deadline 仍
   停在 pending 的请求（例如 Broker 重启遗留）按 timeout 处理，不进 pending；
-  `error` 行两边都不进。
+  `error` 行两边都不进。`pending` 与 `denied` 都只看该单元**最近一次**请求
+  （按插入顺序）；更早的请求不再影响当前状态（`error` 行跳过，继续看更早的
+  一条）。
 
 批准落库前会核对普通 Grant 的 `secret_grant_revocations` generation 快照：
 如果发卡期间发生过 Remove，相关条目/字段的 generation 已变，这次请求整体按

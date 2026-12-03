@@ -322,17 +322,21 @@ export class SpecBroker {
           throw error;
         }
       }
-      this.deps.specs.save(
-        parsed.spec,
-        prepared.needed,
-        parsed.request_id,
-        decision.decided_by,
-        decision.decided_at,
-      );
-      // The grant exists and shows under `approved` from now on, so a denied
-      // marker would be wrong even if the ledger update below fails.
+      // Grant + ledger settle in one transaction: either the Owner sees a new
+      // authorization and the request is closed as approved, or neither
+      // happened. A half-written pair would leave approved and (after the
+      // deadline) a false timeout/denied for the same unit.
+      this.deps.specs.transaction(() => {
+        this.deps.specs.save(
+          parsed.spec,
+          prepared.needed,
+          parsed.request_id,
+          decision.decided_by,
+          decision.decided_at,
+        );
+        this.deps.specs.settleRequest(parsed.request_id, "approved", decision.decided_at);
+      });
       settled = true;
-      this.deps.specs.settleRequest(parsed.request_id, "approved", decision.decided_at);
       // The answer is when the request set as a whole stops being wholly
       // covered: the earliest expiry among every unit asked for, including
       // pre-covered ones.

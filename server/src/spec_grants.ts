@@ -286,6 +286,15 @@ export class SpecGrantStore {
     return result.changes;
   }
 
+  /**
+   * Run `fn` in one immediate SQLite transaction on this store's connection.
+   * Used where two writes must stand or fall together (grant + ledger).
+   * Nested store transactions become savepoints.
+   */
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn).immediate();
+  }
+
   /** Record a parked approval request so `spec status` can report it as pending. */
   recordRequest(requestId: string, spec: string, units: SpecUnit[], deadlineMs: number): void {
     if (typeof requestId !== "string" || !UUID.test(requestId)) throw new Error("invalid request_id");
@@ -332,43 +341,15 @@ export class SpecGrantStore {
         WHERE spec = ? AND expires_at > ?
         ORDER BY item_name, field`,
     ).all(reference, nowMs);
-    const pendingRows = this.db.query<SpecRequestRow, [string, number]>(
-      `SELECT * FROM ${SPEC_REQUEST_TABLE}
-        WHERE spec = ? AND status = 'pending' AND deadline > ?
-        ORDER BY rowid`,
-    ).all(reference, nowMs);
-    const pending: SpecGrantView["pending"] = [];
-    const pendingKeys = new Set<string>();
-    for (const row of pendingRows) {
-      for (const unit of parseUnits(row.units_json)) {
-        const key = specUnitKey(unit.item_id, unit.field);
-        // A unit can be both approved (old grant) and pending (renewal ask):
-        // report both rather than hiding the outstanding ask behind the grant.
-        if (pendingKeys.has(key)) continue;
-        pendingKeys.add(key);
-        pending.push({
-          item: unit.item,
-          field: unit.field,
-          request_id: row.request_id,
-          deadline: new Date(row.deadline).toISOString(),
-        });
-      }
-    }
 
-    // "Newest request per unit" follows insertion order. created_at is only
-    // millisecond-granular, and request ids are random UUIDs, so ordering by
-    // (created_at, request_id) can pick an arbitrary row from the same
-    // millisecond. rowid is the ledger's monotonic insert order.
+    // The unit's MOST RECENT request decides, alone. created_at is only
+    // millisecond-granular and request ids are random, so insertion order
+    // (rowid) is the tie-break. Error rows are invisible (the ask never
+    // reached the Owner), so for them the previous request still counts.
     const requestRows = this.db.query<SpecRequestRow, [string]>(
       `SELECT * FROM ${SPEC_REQUEST_TABLE} WHERE spec = ? ORDER BY rowid DESC`,
     ).all(reference);
-
-    // A denial is the answer of the unit's LATEST ask, even when an older
-    // approval is still live: a refused renewal must be visible to the caller
-    // alongside the old grant. A live pending ask still suppresses it; a
-    // pending ask past its deadline is a timeout and is handled below. Error
-    // rows are invisible (the ask never reached the Owner), so an older result
-    // is allowed to win.
+    const pending: SpecGrantView["pending"] = [];
     const denied: SpecGrantView["denied"] = [];
     const seen = new Set<string>();
     for (const row of requestRows) {
@@ -376,9 +357,18 @@ export class SpecGrantStore {
       const expiredPending = row.status === "pending" && row.deadline <= nowMs;
       for (const unit of parseUnits(row.units_json)) {
         const key = specUnitKey(unit.item_id, unit.field);
-        if (seen.has(key) || pendingKeys.has(key)) continue;
+        if (seen.has(key)) continue;
         seen.add(key);
-        if (row.status === "denied" || row.status === "timeout") {
+        if (row.status === "pending" && !expiredPending) {
+          // A pending renewal is reported even while an older grant is live:
+          // `approved` and `pending` describe different facts.
+          pending.push({
+            item: unit.item,
+            field: unit.field,
+            request_id: row.request_id,
+            deadline: new Date(row.deadline).toISOString(),
+          });
+        } else if (row.status === "denied" || row.status === "timeout") {
           denied.push({
             item: unit.item,
             field: unit.field,
@@ -392,6 +382,8 @@ export class SpecGrantStore {
             decided_at: new Date(row.deadline).toISOString(),
           });
         }
+        // A latest "approved" request adds nothing: the grant table above is
+        // what reports live coverage.
       }
     }
 

@@ -123,7 +123,7 @@ test("an error status is invisible, and an older denial still counts", () => {
   }]);
 });
 
-test("a live pending ask still suppresses a denial; an expired one does not", () => {
+test("a newer live pending ask keeps the unit out of denied", () => {
   const { store } = makeStore();
   const denied = "00000000-0000-4000-8000-000000000012";
   store.recordRequest(denied, SPEC, [UNIT], DEADLINE);
@@ -147,6 +147,41 @@ test("an approved unit can also have a pending renewal ask", () => {
     item: ITEM,
     field: "password",
     request_id: renewal,
+    deadline: new Date(NOW + 60_000).toISOString(),
+  }]);
+});
+
+test("only the most recent ask decides: an older live pending does not hide a newer denial", () => {
+  const { store } = makeStore();
+  const olderPending = "00000000-0000-4000-8000-000000000016";
+  const newerDenied = "00000000-0000-4000-8000-000000000017";
+  store.recordRequest(olderPending, SPEC, [UNIT], NOW + 60_000);
+  store.recordRequest(newerDenied, SPEC, [UNIT], DEADLINE);
+  store.settleRequest(newerDenied, "denied", new Date(NOW + 1).toISOString());
+
+  const status = store.status(SPEC);
+  expect(status.pending).toEqual([]);
+  expect(status.denied).toEqual([{
+    item: ITEM,
+    field: "password",
+    decided_at: new Date(NOW + 1).toISOString(),
+  }]);
+});
+
+test("the reverse order: a newer live pending hides an older denial", () => {
+  const { store } = makeStore();
+  const olderDenied = "00000000-0000-4000-8000-000000000018";
+  const newerPending = "00000000-0000-4000-8000-000000000019";
+  store.recordRequest(olderDenied, SPEC, [UNIT], DEADLINE);
+  store.settleRequest(olderDenied, "denied", new Date(NOW).toISOString());
+  store.recordRequest(newerPending, SPEC, [UNIT], NOW + 60_000);
+
+  const status = store.status(SPEC);
+  expect(status.denied).toEqual([]);
+  expect(status.pending).toEqual([{
+    item: ITEM,
+    field: "password",
+    request_id: newerPending,
     deadline: new Date(NOW + 60_000).toISOString(),
   }]);
 });

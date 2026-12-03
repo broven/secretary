@@ -145,6 +145,31 @@ test("a failed card send settles the request instead of leaving it pending", asy
   expect(row?.status).toBe("error");
 });
 
+test("a ledger settlement failure rolls back the grant instead of leaving approved+denied", async () => {
+  const stack = makeStack();
+  const originalSettle = stack.specs.settleRequest.bind(stack.specs);
+  let failedOnce = false;
+  stack.specs.settleRequest = ((requestId: string, status: string, decidedAt?: string) => {
+    if (status === "approved" && !failedOnce) {
+      failedOnce = true;
+      throw new Error("ledger unavailable");
+    }
+    return originalSettle(requestId, status as never, decidedAt);
+  }) as typeof stack.specs.settleRequest;
+
+  const { pending } = await stack.broker.prepare(specBody(), CLIENT);
+  await expect(pending).rejects.toThrow("ledger unavailable");
+
+  const status = stack.specs.status(SPEC);
+  expect(status.approved).toEqual([]);
+  expect(status.pending).toEqual([]);
+  expect(status.denied).toEqual([]);
+  const row = stack.db.query<{ status: string }, []>(
+    "SELECT status FROM secret_spec_requests",
+  ).get();
+  expect(row?.status).toBe("error");
+});
+
 test("an Item removed while the spec card is pending fails the approval without writing a grant", async () => {
   const db = new Database(":memory:");
   const grants = new GrantStore(db);
