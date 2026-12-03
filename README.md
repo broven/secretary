@@ -198,8 +198,9 @@ SECRETARY_SPEC=owner/repo#42 secretary exec --reason "..." \
 ```
 
 `SECRETARY_APPROVAL_WAIT_MS` (default `75000`) bounds how long the CLI itself
-waits for a decision. Lower it to fit a shorter agent-harness command timeout;
-the broker's approval window is unaffected.
+waits for a decision. It may only lower that wait (100–75000 ms); larger values
+are rejected before any request is sent. The broker's approval window is
+unaffected.
 
 `field` is `password`, `username`, or a custom field name. Approve from the
 Telegram card; repeats within the TTL run without a card. For code agents,

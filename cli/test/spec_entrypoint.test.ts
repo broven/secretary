@@ -116,6 +116,18 @@ test("the real wrapper exits 0 when the broker approves", async () => {
   });
 }, 10_000);
 
+test("a wait above the default is rejected before any request is sent", async () => {
+  const broker = await startFakeBroker(() => Response.json({
+    approved: true,
+    expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+  }));
+  const result = await runCli(broker.url, { waitMs: 75_001 });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain("75000");
+  // Invalid configuration fails closed: the Broker never sees an ask.
+  expect(broker.requests).toHaveLength(0);
+}, 10_000);
+
 test("the real wrapper exits 1 when the Owner denies", async () => {
   const broker = await startFakeBroker(() => Response.json({ approved: false, reason: "denied" }));
   const result = await runCli(broker.url, { waitMs: 1_000 });

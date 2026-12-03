@@ -57,9 +57,10 @@ const HEADER_TIMEOUT_MS = 30_000;
  */
 const APPROVAL_WAIT_MS = 75_000;
 /**
- * Optional override for the CLI's own wait (100 ms–10 min). It can only make
- * the client give up sooner; it never extends the Broker's window. The wrapper
- * allowlists it so an agent harness with a shorter command timeout can adapt.
+ * Optional override for the CLI's own wait, 100 ms through the default 75 s.
+ * It can only make the client give up sooner, never later; a value above the
+ * default is invalid. The wrapper allowlists it so an agent harness with a
+ * shorter command timeout can adapt.
  */
 export const APPROVAL_WAIT_ENV = "SECRETARY_APPROVAL_WAIT_MS";
 /** Exit code for "the Owner has not answered yet" — distinct from a real failure. */
@@ -221,8 +222,8 @@ function approvalWaitMs(env: Record<string, string | undefined>): number {
   const raw = env[APPROVAL_WAIT_ENV]?.trim();
   if (!raw) return APPROVAL_WAIT_MS;
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < 100 || value > 10 * 60_000) {
-    throw new Error(`${APPROVAL_WAIT_ENV} 必须是 100–600000 之间的整数毫秒`);
+  if (!Number.isInteger(value) || value < 100 || value > APPROVAL_WAIT_MS) {
+    throw new Error(`${APPROVAL_WAIT_ENV} 必须是 100–${APPROVAL_WAIT_MS} 之间的整数毫秒`);
   }
   return value;
 }
