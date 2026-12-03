@@ -46,6 +46,8 @@ export type RequestBody = {
   command_argv: string[];
   items: WireItemRequest[];
   client_public_key_jwk: JsonWebKey;
+  /** Optional canonical spec reference (`owner/repo#N`); see ADR-0012. */
+  spec?: string;
   /** Optional cross-check; must match the client the bearer token maps to. */
   client_id?: string;
 };
@@ -86,6 +88,51 @@ export const MAX_ARGV_ENTRIES = 200;
 export const MAX_ARGV_ENTRY_LENGTH = 4096;
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// ---------------------------------------------------------------------------
+// Spec grants (CONTEXT.md "Spec grant", ADR-0012)
+// ---------------------------------------------------------------------------
+
+/**
+ * A spec reference: lowercase `owner/repo#N`. The CLI lowercases user input
+ * before validating; the Broker accepts only this canonical form, because two
+ * spellings of one spec must never become two authorization scopes.
+ *
+ * The spec is self-reported by the Client and therefore forgeable — the same
+ * trust level as `repo` (ADR-0012).
+ */
+export const SPEC_REFERENCE = /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*#[1-9][0-9]*$/;
+
+export function isSpecReference(value: unknown): value is string {
+  return typeof value === "string" && SPEC_REFERENCE.test(value);
+}
+
+/** A spec approval always lasts exactly this long, never longer. */
+export const SPEC_GRANT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export type SpecApprovalItem = { name: string; fields: SecretField[] };
+
+/** POST /v1/spec-approvals body. */
+export type SpecApprovalBody = {
+  request_id: string;
+  /** Canonical lowercase `owner/repo#N`. */
+  spec: string;
+  reason?: string;
+  items: SpecApprovalItem[];
+};
+
+export type SpecApprovalResult =
+  | { approved: true; expires_at: string }
+  | { approved: false; reason: "denied" | "timeout" };
+
+/** GET /v1/spec-grants?spec=… response body. */
+export type SpecGrantView = {
+  spec: string;
+  approved: Array<{ item: string; field: SecretField; expires_at: string; remaining_seconds: number }>;
+  pending: Array<{ item: string; field: SecretField; request_id: string; deadline: string }>;
+  denied: Array<{ item: string; field: SecretField; decided_at: string }>;
+};
+
 
 // Env names the CLI refuses as aliases and the broker refuses again server-side:
 // once env names left the grant scope, the server became the last place that can

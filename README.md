@@ -188,7 +188,19 @@ never unsets environment variables.
 secretary list                  # safe catalog: names and fields, no values
 secretary exec --reason "why you need it" \
   --item "ITEM NAME" field=ENV_NAME [--item ...] -- command args...
+
+# Owner approves one spec reference for 7 days; any client / repo may then use
+# the listed fields by setting SECRETARY_SPEC on exec (inline code included).
+secretary spec approve owner/repo#42 --item "ITEM NAME" field[,field] [--reason "why"]
+secretary spec status owner/repo#42 [--json]
+SECRETARY_SPEC=owner/repo#42 secretary exec --reason "..." \
+  --item "ITEM NAME" field=ENV_NAME -- command args...
 ```
+
+`SECRETARY_APPROVAL_WAIT_MS` (default `75000`) bounds how long the CLI itself
+waits for a decision. It may only lower that wait (100–75000 ms); larger values
+are rejected before any request is sent. The broker's approval window is
+unaffected.
 
 `field` is `password`, `username`, or a custom field name. Approve from the
 Telegram card; repeats within the TTL run without a card. For code agents,

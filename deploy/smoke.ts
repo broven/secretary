@@ -39,6 +39,9 @@ const EMAIL = "secretary-smoke@example.com";
 const MASTER_PASSWORD = "smoke-master-password-1";
 const ITEM_NAME = "Smoke Test Item";
 const SECRET_VALUE = "smoke-secret-value-8d3f";
+/** A second Item the spec does NOT list, for the whole-item scenario. */
+const OTHER_ITEM_NAME = "Smoke Other Item";
+const OTHER_SECRET_VALUE = "other-smoke-value-9f2c";
 const BW_PATH = "/usr/local/bin/bw";
 
 function log(message: string) {
@@ -179,6 +182,17 @@ async function main() {
       username: "smoke-user",
       itemPassword: SECRET_VALUE,
       appDataDir: mkdtempSync(join(scratch, "bw-")),
+      tlsCaFile: CA_FILE,
+    });
+    await createLoginItemWithBw({
+      bwPath: BW_PATH,
+      baseUrl: vaultwardenUrl,
+      email: EMAIL,
+      password: MASTER_PASSWORD,
+      itemName: OTHER_ITEM_NAME,
+      username: "other-user",
+      itemPassword: OTHER_SECRET_VALUE,
+      appDataDir: mkdtempSync(join(scratch, "bw-other-")),
       tlsCaFile: CA_FILE,
     });
     writeFileSync(join(DEPLOY, "secrets", "bw_clientid"), apiKey.client_id, { mode: 0o600 });
@@ -366,6 +380,159 @@ async function main() {
       throw new Error(`the post-approval grant still carries the admin approval_id: ${adminApprovalId}`);
     }
     log(`SMOKE PASSED: 3. after removal the same call re-entered approval and wrote a new approval_id (${regrant[8]})`);
+
+    // --- Spec grants (issue #25, ADR-0012) -------------------------------
+    const specReference = "broven/secretary#25";
+    const specRepo = mkdtempSync(join(scratch, "spec-repo-"));
+    const noSpecRepo = mkdtempSync(join(scratch, "no-spec-repo-"));
+    const specEnv = { ...secondEnv, SECRETARY_SPEC: specReference };
+    const specExecArgv = (field: string, envName: string) => [
+      join(REPO_ROOT, "cli", "scripts", "secretary"),
+      "exec", "--reason", "spec-authorized unattended development smoke run",
+      "--item", ITEM_NAME, `${field}=${envName}`,
+      "--", "sh", probe,
+    ];
+    const specStatus = async () => {
+      const statusRun = await run([
+        join(REPO_ROOT, "cli", "scripts", "secretary"),
+        "spec", "status", specReference, "--json",
+      ], { env: cliEnv });
+      if (statusRun.exitCode !== 0) throw new Error(`spec status failed: ${statusRun.stderr}`);
+      return JSON.parse(statusRun.stdout) as {
+        approved: Array<{ item: string; field: string; remaining_seconds: number }>;
+      };
+    };
+
+    log("scenario S1: client A approves the spec for 7 days (auto-approver stands in for the Owner)");
+    const specApproved = await run([
+      join(REPO_ROOT, "cli", "scripts", "secretary"),
+      "spec", "approve", specReference,
+      "--item", ITEM_NAME, "password",
+      "--reason", "smoke: unattended development needs this credential for a week",
+    ], { env: cliEnv });
+    if (specApproved.exitCode !== 0) {
+      throw new Error(`spec approve failed (${specApproved.exitCode}): ${specApproved.stderr}`);
+    }
+    const statusAfterApprove = await specStatus();
+    const approvedUnit = statusAfterApprove.approved.find(
+      (entry) => entry.item === ITEM_NAME && entry.field === "password",
+    );
+    if (!approvedUnit) {
+      throw new Error(`spec status has no approved ${ITEM_NAME}.password: ${JSON.stringify(statusAfterApprove)}`);
+    }
+    if (approvedUnit.remaining_seconds <= 6.9 * 24 * 3600) {
+      throw new Error(`spec grant is not ~7 days: ${JSON.stringify(approvedUnit)}`);
+    }
+    log(`  CLI: ${specApproved.stdout.trim()}`);
+    log(`SMOKE PASSED: S1. spec status reports ${ITEM_NAME}.password with ~7 days left (${approvedUnit.remaining_seconds}s)`);
+
+    log("scenario S2: another client, another repo, SECRETARY_SPEC set → no approval (ordinary and inline)");
+    const specOrdinary = await run(specExecArgv("password", "SMOKE_TOKEN"), { env: specEnv, cwd: specRepo });
+    if (specOrdinary.exitCode !== 0) throw new Error(`spec ordinary exec failed: ${specOrdinary.stderr}`);
+    if (specOrdinary.stdout !== SECRET_VALUE) {
+      throw new Error(`spec ordinary exec child env mismatch: got ${JSON.stringify(specOrdinary.stdout)}`);
+    }
+    if (!specOrdinary.stderr.includes("本次命中已有授权")) {
+      throw new Error(`spec ordinary exec did not reuse the grant; stderr: ${specOrdinary.stderr}`);
+    }
+    const specInline = await run([
+      join(REPO_ROOT, "cli", "scripts", "secretary"),
+      "exec", "--reason", "spec-authorized inline smoke run",
+      "--item", ITEM_NAME, "password=SMOKE_TOKEN",
+      "--", "sh", "-c", 'printf %s "$SMOKE_TOKEN"',
+    ], { env: specEnv, cwd: specRepo });
+    if (specInline.exitCode !== 0) throw new Error(`spec inline exec failed: ${specInline.stderr}`);
+    if (specInline.stdout !== SECRET_VALUE) {
+      throw new Error(`spec inline exec child env mismatch: got ${JSON.stringify(specInline.stdout)}`);
+    }
+    if (!specInline.stderr.includes("本次命中已有授权")) {
+      throw new Error(`spec inline exec did not reuse the grant; stderr: ${specInline.stderr}`);
+    }
+    log(`SMOKE PASSED: S2. client B in another repo used ${ITEM_NAME}.password without approval, inline code included`);
+
+    log("scenario S3: the same client without SECRETARY_SPEC must still ask");
+    const withoutSpec = await run(specExecArgv("password", "SMOKE_TOKEN"), { env: secondEnv, cwd: noSpecRepo });
+    if (withoutSpec.exitCode !== 0) throw new Error(`no-spec exec failed: ${withoutSpec.stderr}`);
+    if (withoutSpec.stdout !== SECRET_VALUE) {
+      throw new Error(`no-spec exec child env mismatch: got ${JSON.stringify(withoutSpec.stdout)}`);
+    }
+    if (withoutSpec.stderr.includes("本次命中已有授权")) {
+      throw new Error(`no-spec exec must not reuse a spec grant; stderr: ${withoutSpec.stderr}`);
+    }
+    log("SMOKE PASSED: S3. without SECRETARY_SPEC the same field went through approval, not the fast path");
+
+    log("scenario S4: a field the spec never listed must still ask");
+    const unlisted = await run([
+      join(REPO_ROOT, "cli", "scripts", "secretary"),
+      "exec", "--reason", "spec must not cover a field it never listed",
+      "--item", ITEM_NAME, "username=SMOKE_USER",
+      "--", "sh", "-c", 'printf %s "$SMOKE_USER"',
+    ], { env: specEnv, cwd: specRepo });
+    if (unlisted.exitCode !== 0) throw new Error(`unlisted-field exec failed: ${unlisted.stderr}`);
+    if (unlisted.stdout !== "smoke-user") {
+      throw new Error(`unlisted-field exec child env mismatch: got ${JSON.stringify(unlisted.stdout)}`);
+    }
+    if (unlisted.stderr.includes("本次命中已有授权")) {
+      throw new Error(`unlisted field must not reuse the spec grant; stderr: ${unlisted.stderr}`);
+    }
+    log("  （卡片文字「来自 spec」由 server/test/integration.test.ts 的 containment 测试覆盖；auto-approver 不渲染卡片）");
+    log("SMOKE PASSED: S4. an unlisted field (username) went through approval despite SECRETARY_SPEC");
+
+    log("scenario S4b: a whole item the spec never listed still asks, and the approval card carries the spec");
+    const otherItem = await run([
+      join(REPO_ROOT, "cli", "scripts", "secretary"),
+      "exec", "--reason", "spec must not cover an item it never listed",
+      "--item", OTHER_ITEM_NAME, "password=SMOKE_OTHER",
+      "--", "sh", "-c", 'printf %s "$SMOKE_OTHER"',
+    ], { env: specEnv, cwd: specRepo });
+    if (otherItem.exitCode !== 0) throw new Error(`unlisted-item exec failed: ${otherItem.stderr}`);
+    if (otherItem.stdout !== OTHER_SECRET_VALUE) {
+      throw new Error(`unlisted-item exec child env mismatch: got ${JSON.stringify(otherItem.stdout)}`);
+    }
+    if (otherItem.stderr.includes("本次命中已有授权")) {
+      throw new Error(`an unlisted item must not reuse the spec grant; stderr: ${otherItem.stderr}`);
+    }
+    // The auto-approver does not render Telegram, so observe the card object it
+    // received: the dev log line names the item and the spec the card carried.
+    const brokerLogs = await run([...COMPOSE, "logs", "--no-color", "broker"], { env: composeEnv });
+    const brokerLogOutput = `${brokerLogs.stdout}\n${brokerLogs.stderr}`;
+    const cardEvidence = brokerLogOutput.split("\n").find((line) =>
+      line.includes("dev auto-approver") &&
+      line.includes(`items=${OTHER_ITEM_NAME}`) &&
+      line.includes(`spec=${specReference}`)
+    );
+    if (!cardEvidence) {
+      throw new Error(`no auto-approver log proving the card carried the spec:\n${brokerLogOutput}`);
+    }
+    log(`  ${cardEvidence.trim()}`);
+    log("SMOKE PASSED: S4b. an unlisted whole item went through approval and its card carried the spec");
+
+    log("scenario S5: push the spec grant's expiry into the past; the S2 call must ask again");
+    const expiryScript = [
+      'const { Database } = require("bun:sqlite");',
+      'const db = new Database("/data/secretary.sqlite");',
+      `db.run("UPDATE secret_spec_grants SET expires_at = ? WHERE spec = ?", [Date.now() - 1000, ${JSON.stringify(specReference)}]);`,
+      `const rows = db.query("SELECT expires_at FROM secret_spec_grants WHERE spec = ?").all(${JSON.stringify(specReference)});`,
+      'if (rows.length === 0 || rows.some((row) => row.expires_at > Date.now())) { console.error("expiry not moved"); process.exit(1); }',
+      'console.log("expired " + rows.length);',
+    ].join("\n");
+    const expiring = await runOrDie([
+      ...COMPOSE, "exec", "-T", "broker", "bun", "-e", expiryScript,
+    ], { env: composeEnv });
+    const expiredRun = await run(specExecArgv("password", "SMOKE_TOKEN"), { env: specEnv, cwd: specRepo });
+    if (expiredRun.exitCode !== 0) throw new Error(`post-expiry exec failed: ${expiredRun.stderr}`);
+    if (expiredRun.stdout !== SECRET_VALUE) {
+      throw new Error(`post-expiry exec child env mismatch: got ${JSON.stringify(expiredRun.stdout)}`);
+    }
+    if (expiredRun.stderr.includes("本次命中已有授权")) {
+      throw new Error(`expired spec grant must not cover the request; stderr: ${expiredRun.stderr}`);
+    }
+    const statusAfterExpiry = await specStatus();
+    if (statusAfterExpiry.approved.some((entry) => entry.item === ITEM_NAME && entry.field === "password")) {
+      throw new Error(`spec status still lists the expired grant: ${JSON.stringify(statusAfterExpiry)}`);
+    }
+    log(`  ${expiring.stdout.trim()}`);
+    log("SMOKE PASSED: S5. after expiry the same call went through approval and status dropped the unit");
 
     log("");
     log("SMOKE PASSED");

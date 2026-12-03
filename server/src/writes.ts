@@ -16,6 +16,7 @@ import type { Approver, WriteCard, WriteCardKind, WriteCardLine, WriteNote } fro
 import { ENTRY_PATH_PREFIX, EntryStore, mintEntryNonce, type EntryDraft } from "./entry.ts";
 import type { GrantStore } from "./grants.ts";
 import type { AuthedClient } from "./requests.ts";
+import type { SpecGrantStore } from "./spec_grants.ts";
 import {
   MAX_DESCRIPTION_LENGTH,
   MAX_FIELD_VALUE_LENGTH,
@@ -396,6 +397,8 @@ export type EntryPayload = {
 export type WriteBrokerDeps = {
   vault: Vault;
   grants: GrantStore;
+  /** Optional so focused write tests need not stand up the spec store. */
+  specs?: SpecGrantStore;
   approver: Approver;
   /** Organization/Collection for new Items; null = the account's personal space. */
   placement?: ItemPlacement | null;
@@ -887,12 +890,16 @@ export class WriteBroker {
     // still exists, but using it needs a new Approval. Revoking after trashing
     // could strand live grants with no Item identity available to a retry.
     let revoked = this.deps.grants.revokeForItem(existing.item_id);
+    this.deps.specs?.revokeForItem(existing.item_id);
     await this.deps.vault.trashItem(latest.item_id);
     // Close the mutation window: a read may have resolved the still-visible
     // Item after the first revocation. This second generation bump invalidates
     // its snapshot and deletes any Grant it managed to save before trashing
     // completed.
     revoked += this.deps.grants.revokeForItem(existing.item_id);
+    // A spec approval that resolved while the mutation was in flight must not
+    // leave a row pointing at the trashed Item.
+    this.deps.specs?.revokeForItem(existing.item_id);
     return {
       status: "applied",
       operation: "remove",
@@ -936,11 +943,13 @@ export class WriteBroker {
     // As with whole-Item removal, fail safe: losing authorization early can be
     // recovered through Approval, while a stale grant after deletion cannot.
     let revoked = this.deps.grants.revokeForItem(existing.item_id, field);
+    this.deps.specs?.revokeForItem(existing.item_id, field);
     if (draft) {
       await this.deps.vault.replaceItem(existing.item_id, draft);
       // As above, invalidate reads that resolved the Field while replacement
       // was in flight and remove any Grant saved during that interval.
       revoked += this.deps.grants.revokeForItem(existing.item_id, field);
+      this.deps.specs?.revokeForItem(existing.item_id, field);
     }
     return {
       status: "applied",

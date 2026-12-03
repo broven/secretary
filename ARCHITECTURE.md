@@ -75,6 +75,22 @@ stays the source of truth), Windows support for the CLI (macOS/Linux first).
    Nothing is persisted server-side but Grants, Sightings, and destructive-write
    revocation watermarks — never job results, write outcomes, or plaintext.
 
+**Spec grants (ADR-0012).** A Request may carry a canonical spec reference
+(`owner/repo#N`, `SECRETARY_SPEC` in the CLI). For each `(item, field)` unit the
+Broker takes the union of the ordinary Grant check and a live
+`secret_spec_grants` row for that spec; a spec grant covers any authenticated
+Client, any repo, and Inline shell. The Owner creates one by approving a
+two-button "批准 spec" card for 7 days; only units not already covered are put
+on it. `GET /v1/spec-grants` reports approved units with their remaining time,
+plus pending and last-denied asks (an ask that failed before reaching the Owner is
+not reported). A unit with under two days left is re-asked
+on the next spec-approval request. There is no revoke surface of its own:
+expiry is the time bound, the existing Remove operation also deletes spec grants
+for the Item/Field it deletes, and stopping the Broker cuts access. Rotating a
+value does **not** revoke a spec grant. A spec-only Sighting therefore carries no
+revoke button; a mixed Grant + spec Sighting says so and shows what the button
+leaves in place.
+
 ## Write flow
 
 Writes are a separate pipeline (`server/src/writes.ts`) over the same broker, vault

@@ -106,6 +106,24 @@ the ordinary Grant rules — containment matching, Sighting on first reuse,
 revocation — apply exactly as they do to any other card-minted Grant
 (ADR-0011).
 
+## Spec grant（spec 授权）
+
+A stored authorization created when the Owner approves **one spec reference**
+(canonical lowercase `owner/repo#N`) for **7 days**. Its unit is
+`(spec, item, field)`, deliberately without caller, client, or repo: any
+authenticated Client, in any repository, that names the spec in its Request is
+covered. It is the one form of Grant that also covers Inline shell — with the
+warning on its card that it does.
+
+The spec reference is client-reported and forgeable, exactly like Repo; it is a
+statement of intent, not an identity. Only low-risk Items belong in one. A spec
+grant expires naturally and has no revoke surface of its own; a unit with under
+two days left is asked again (and re-extended to seven days), and deleting an
+Item or Field through Remove also deletes the spec grants pointing at it. The
+Approver never gets a revoke button for a spec-only Sighting. `spec status` lists
+what it covers, while `spec approve` creates it through a two-button card
+(ADR-0012).
+
 ## Repo
 
 The identity of the codebase a Request originates from, derived from the git

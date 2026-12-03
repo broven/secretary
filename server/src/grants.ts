@@ -691,6 +691,33 @@ export class GrantStore {
   }
 
   /**
+   * Throw when any unit's Item/Field generation changed since `snapshot` was
+   * taken. `save` runs this inside its write transaction; the spec approval
+   * path reuses it before writing its own row, so a Remove that happens while
+   * a spec card is parked cannot authorize a credential that no longer exists.
+   */
+  assertNotRevoked(snapshot: GrantRevocationSnapshot, units: SecretGrantUnit[]): void {
+    if (!Array.isArray(units) || units.length === 0 || units.length > 20) {
+      throw new Error("invalid grant unit count");
+    }
+    const currentGeneration = this.db.query<{ generation: number }, [string, string]>(
+      `SELECT generation FROM ${GRANT_REVOCATION_TABLE} WHERE item_id = ? AND field = ?`,
+    );
+    for (const unit of units) {
+      const itemId = assertSecretItemId(unit.item_id);
+      const field = assertSecretField(unit.field);
+      for (const revocationField of [ITEM_REVOCATION_SCOPE, field]) {
+        const key = revocationKey(itemId, revocationField);
+        const expected = snapshot.get(key);
+        const current = currentGeneration.get(itemId, revocationField)?.generation ?? 0;
+        if (expected === undefined || current !== expected) {
+          throw new GrantRevokedDuringApprovalError();
+        }
+      }
+    }
+  }
+
+  /**
    * Write side: one approval writes one row per grant unit.
    *
    * The approved expiry takes the MAX of old and new so that a top-up
@@ -762,21 +789,9 @@ export class GrantStore {
          FROM ${SECRET_GRANT_TABLE}
         WHERE grant_key = ?`,
     );
-    const currentGeneration = this.db.query<{ generation: number }, [string, string]>(
-      `SELECT generation FROM ${GRANT_REVOCATION_TABLE} WHERE item_id = ? AND field = ?`,
-    );
     const persist = this.db.transaction(() => {
       if (revocationSnapshot) {
-        for (const unit of normalizedUnits) {
-          for (const revocationField of [ITEM_REVOCATION_SCOPE, unit.field]) {
-            const key = revocationKey(unit.item_id, revocationField);
-            const expected = revocationSnapshot.get(key);
-            const current = currentGeneration.get(unit.item_id, revocationField)?.generation ?? 0;
-            if (expected === undefined || current !== expected) {
-              throw new GrantRevokedDuringApprovalError();
-            }
-          }
-        }
+        this.assertNotRevoked(revocationSnapshot, normalizedUnits);
       }
 
       const saved: SecretGrant[] = [];

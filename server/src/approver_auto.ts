@@ -9,6 +9,8 @@ import type {
   ApprovalDecision,
   Approver,
   SightingCard,
+  SpecApprovalCard,
+  SpecApprovalDecision,
   WriteCard,
   WriteDecision,
   WriteNote,
@@ -28,8 +30,13 @@ export function createAutoApprover(opts: {
   return {
     async requestApproval(card: ApprovalCard): Promise<ApprovalDecision> {
       // Loud on every single call: this line is the only trace that a request
-      // bypassed human review.
-      log(`WARNING: dev auto-approver enabled — approving without human review: ${card.id}`);
+      // bypassed human review. The item/spec fields make smoke able to observe
+      // what the Telegram renderer would have put on the card.
+      const items = card.items.map((item) => item.name).join(", ");
+      log(
+        `WARNING: dev auto-approver enabled — approving without human review: ${card.id} ` +
+        `(items=${items}${card.spec ? ` spec=${card.spec}` : ""})`,
+      );
       return {
         approved: true,
         ttl: card.inline_shell ? "once" : "1h",
@@ -39,6 +46,10 @@ export function createAutoApprover(opts: {
     },
     async requestWriteApproval(card: WriteCard): Promise<WriteDecision> {
       log(`WARNING: dev auto-approver enabled — writing to the vault without human review: ${card.kind} ${card.item}`);
+      return { approved: true, decided_by: "dev-auto-approver", decided_at: new Date().toISOString() };
+    },
+    async requestSpecApproval(card: SpecApprovalCard): Promise<SpecApprovalDecision> {
+      log(`WARNING: dev auto-approver enabled — approving spec ${card.spec} without human review: ${card.id}`);
       return { approved: true, decided_by: "dev-auto-approver", decided_at: new Date().toISOString() };
     },
     async notifyWrite(note: WriteNote): Promise<void> {

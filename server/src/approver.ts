@@ -1,7 +1,7 @@
 // Approver: the channel interface through which the Owner receives Approvals
 // and revocations (see CONTEXT.md). One broker uses one Approver at a time.
 
-import type { ApprovalTtl, WireBinding } from "./types.ts";
+import type { ApprovalTtl, SecretField, WireBinding } from "./types.ts";
 
 export type ApprovalCardItem = {
   name: string;
@@ -25,6 +25,8 @@ export type ApprovalCard = {
   client_name: string;
   /** When the pending approval times out, ISO timestamp (display only). */
   expires_at: string;
+  /** Canonical spec reference the request named, if any (ADR-0012). */
+  spec?: string;
 };
 
 export type ApprovalDecision =
@@ -50,6 +52,23 @@ export type SightingCard = {
   expires_at: string;
   /** Grant rows the revoke button deletes. */
   grant_keys: string[];
+  /**
+   * False when every covering authorization is a Spec grant: spec grants have
+   * no active revocation (ADR-0012), so the notification carries no buttons.
+   * Absent means true (ordinary Grant rows back the Sighting).
+   */
+  revocable?: boolean;
+  /**
+   * Present only when an ordinary Grant and a spec grant both cover parts of
+   * this Request. The revoke button deletes Grant rows; the spec authorization
+   * survives it, and the Owner must be told (ADR-0012).
+   */
+  spec_coverage?: {
+    spec: string;
+    units: Array<{ item: string; field: string }>;
+    /** Earliest spec expiry among the covered units, ISO. */
+    expires_at: string;
+  };
 };
 
 /** One entry of the Owner's grant listing: one approval as it stands now. */
@@ -74,12 +93,37 @@ export interface Approver extends WriteApprover {
    * must honor first-decision-wins.
    */
   requestApproval(card: ApprovalCard, timeoutMs: number): Promise<ApprovalDecision>;
+  /**
+   * Deliver a "approve this spec" card (7 days, exactly approve or deny) and
+   * wait for the decision. Same timeout and first-decision-wins contract.
+   */
+  requestSpecApproval(card: SpecApprovalCard, timeoutMs: number): Promise<SpecApprovalDecision>;
   /** Best-effort: failures must be swallowed (log only) — a Sighting never blocks. */
   notifySighting(card: SightingCard): Promise<void>;
   /** Begin any background work (e.g. getUpdates long polling). */
   start(): void;
   stop(): void;
 }
+
+// ---------------------------------------------------------------------------
+// Spec approval (CONTEXT.md "Spec grant", ADR-0012)
+// ---------------------------------------------------------------------------
+
+/** What a spec approval card asks the Owner to authorize for 7 days. */
+export type SpecApprovalCard = {
+  /** Request id — used only for correlation in logs. */
+  id: string;
+  /** Canonical lowercase `owner/repo#N`. */
+  spec: string;
+  reason?: string;
+  items: Array<{ name: string; fields: SecretField[] }>;
+  /** When the pending approval times out, ISO timestamp (display only). */
+  expires_at: string;
+};
+
+export type SpecApprovalDecision =
+  | { approved: true; decided_by?: string; decided_at: string }
+  | { approved: false; reason: "denied" | "timeout" };
 
 // ---------------------------------------------------------------------------
 // Write path

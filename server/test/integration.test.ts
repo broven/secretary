@@ -11,6 +11,8 @@ import { startHttpServer } from "../src/http.ts";
 import { RequestBroker } from "../src/requests.ts";
 import { TelegramApprover } from "../src/approver_telegram.ts";
 import { createAutoApprover } from "../src/approver_auto.ts";
+import { SpecBroker } from "../src/spec_approvals.ts";
+import { SpecGrantStore } from "../src/spec_grants.ts";
 import type { ResolvedItem, SecretField, Vault } from "../src/vault.ts";
 import { resolveNamesAgainstCatalog, valueKey } from "../src/vault.ts";
 import { WriteBroker } from "../src/writes.ts";
@@ -26,8 +28,10 @@ type FakeItem =
 class FakeVault implements Vault {
   syncCount = 0;
   private readonly items: Array<ResolvedItem & { values: Partial<Record<SecretField, string>> }>;
-  constructor(items: FakeItem[]) {
+  private readonly resolveDelayMs: number;
+  constructor(items: FakeItem[], resolveDelayMs = 0) {
     this.items = items.map((item) => ({ created_at: item.revision, how_to_get: "", ...item }));
+    this.resolveDelayMs = resolveDelayMs;
   }
   async catalog(query = "") {
     const normalized = query.trim().toLowerCase();
@@ -51,6 +55,7 @@ class FakeVault implements Vault {
     throw new Error("fake vault: read-only");
   }
   async resolveByName(names: string[]) {
+    if (this.resolveDelayMs > 0) await Bun.sleep(this.resolveDelayMs);
     return resolveNamesAgainstCatalog(names, this.items);
   }
   async itemNames() {
@@ -78,6 +83,9 @@ type Stack = {
   telegram: FakeTelegram;
   approver: TelegramApprover;
   grants: GrantStore;
+  specs: SpecGrantStore;
+  /** The shared in-memory database, for expiry/clocks the API cannot reach. */
+  db: Database;
   vault: FakeVault;
   stop(): void;
 };
@@ -87,9 +95,10 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()!();
 });
 
-async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise<Stack> {
+async function startStack(options: { approvalTimeoutMs?: number; vaultResolveDelayMs?: number } = {}): Promise<Stack> {
   const db = new Database(":memory:");
   const grants = new GrantStore(db);
+  const specs = new SpecGrantStore(db);
   const clients = new ClientRegistry(db);
   const { client_id, token } = clients.add("test-agent");
   const vault = new FakeVault([
@@ -109,7 +118,7 @@ async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise
       fields: ["password"],
       values: { password: "other-secret-value" },
     },
-  ]);
+  ], options.vaultResolveDelayMs ?? 0);
   const telegram = await startFakeTelegram();
   const approver = new TelegramApprover(
     { botToken: "test-bot-token", chatId: "100", allowedUserIds: [OWNER], apiBase: telegram.url },
@@ -127,6 +136,15 @@ async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise
   const broker = new RequestBroker({
     vault,
     grants,
+    specs,
+    approver,
+    approvalTimeoutMs: options.approvalTimeoutMs ?? 5_000,
+    log: () => {},
+  });
+  const specBroker = new SpecBroker({
+    vault,
+    specs,
+    grants,
     approver,
     approvalTimeoutMs: options.approvalTimeoutMs ?? 5_000,
     log: () => {},
@@ -143,6 +161,7 @@ async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise
     clients,
     broker,
     writes,
+    specs: specBroker,
     vault,
     hostname: "127.0.0.1",
     port: 0,
@@ -156,6 +175,8 @@ async function startStack(options: { approvalTimeoutMs?: number } = {}): Promise
     telegram,
     approver,
     grants,
+    specs,
+    db,
     vault,
     stop() {
       approver.stop();
@@ -195,6 +216,43 @@ async function postRequest(stack: Stack, body: unknown, token = stack.token) {
   });
   const text = await response.text();
   return { status: response.status, body: JSON.parse(text.trim()) };
+}
+
+const SPEC = "broven/secretary#25";
+
+async function postSpecApproval(stack: Stack, body: unknown, token = stack.token) {
+  const response = await fetch(`${stack.url}/v1/spec-approvals`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  return { status: response.status, body: JSON.parse(text.trim()) };
+}
+
+async function getSpecStatus(stack: Stack, spec: string, token = stack.token) {
+  const response = await fetch(`${stack.url}/v1/spec-grants?spec=${encodeURIComponent(spec)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const text = await response.text();
+  return { status: response.status, body: JSON.parse(text.trim()) };
+}
+
+function specApprovalBody(overrides: Record<string, unknown> = {}) {
+  return {
+    request_id: crypto.randomUUID(),
+    spec: SPEC,
+    reason: "unattended development needs this credential for 7 days",
+    items: [{ name: "Example API", fields: ["password"] }],
+    ...overrides,
+  };
+}
+
+function specButtons(telegram: FakeTelegram, index: number) {
+  const markup = telegram.sentMessages[index].reply_markup as {
+    inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+  };
+  return markup.inline_keyboard.flat();
 }
 
 /** Wait until the fake telegram has recorded `count` sent messages. */
@@ -972,7 +1030,306 @@ describe("broker integration (fake telegram + fake vault)", () => {
   }, 20_000);
 });
 
-  test("a parked long poll answers with a byte immediately, not after a heartbeat", async () => {
+  describe("spec grants (ADR-0012)", () => {
+  test("approving a spec card grants 7 days to every client and every repo, inline code included", async () => {
+    const stack = await startStack();
+    const second = stack.clients.add("second-agent");
+    const pending = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 1);
+
+    // The card: the spec reference, every item/field, the 7-day term, and the
+    // warning that the spec number is self-reported and covers inline code.
+    const card = stack.telegram.sentMessages[0];
+    expect(card.text).toContain("批准 spec");
+    expect(card.text).toContain(SPEC);
+    expect(card.text).toContain("Example API");
+    expect(card.text).toContain("password");
+    expect(card.text).toContain("7 天");
+    expect(card.text).toContain("任意内联代码");
+    expect(card.text).toContain("spec 号可自报");
+    const buttons = specButtons(stack.telegram, 0);
+    expect(buttons).toHaveLength(2);
+    expect(buttons.every((button) => button.callback_data.startsWith("sp:"))).toBe(true);
+    expect(buttons.map((button) => button.callback_data.split(":")[2]).sort()).toEqual(["approve", "deny"]);
+    for (const button of buttons) {
+      expect(new TextEncoder().encode(button.callback_data).length).toBeLessThanOrEqual(64);
+    }
+
+    stack.telegram.pressButton(buttons.find((button) => button.callback_data.endsWith(":approve"))!.callback_data, OWNER);
+    const approved = await pending;
+    expect(approved.status).toBe(200);
+    expect(approved.body.approved).toBe(true);
+    const remaining = (Date.parse(approved.body.expires_at) - Date.now()) / 1000;
+    expect(remaining).toBeGreaterThan(6.9 * 24 * 3600);
+    expect(remaining).toBeLessThanOrEqual(7 * 24 * 3600 + 10);
+
+    const status = await getSpecStatus(stack, SPEC, second.token);
+    expect(status.status).toBe(200);
+    expect(status.body.spec).toBe(SPEC);
+    expect(status.body.approved).toHaveLength(1);
+    expect(status.body.approved[0]).toMatchObject({ item: "Example API", field: "password", expires_at: approved.body.expires_at });
+    expect(status.body.approved[0].remaining_seconds).toBeGreaterThan(6.9 * 24 * 3600);
+
+    // Another Client, another repo, an ordinary command: the spec grant covers it.
+    const keys = await clientKeys();
+    const body = requestBody({
+      repo: "github.com/another/repo",
+      spec: SPEC,
+      command_argv: ["deploy-tool", "verify"],
+    }, keys.publicKeyJwk);
+    const fast = await postRequest(stack, body, second.token);
+    expect(fast.status).toBe(200);
+    expect(fast.body.approved).toBe(true);
+    expect(fast.body.grant_reused).toBe(true);
+    expect(await decryptCredentialEnvelope(fast.body.credential_envelope, keys.privateKey, body.request_id as string))
+      .toEqual({ EXAMPLE_TOKEN: "example-secret-value" });
+
+    // The Sighting is silent and has NO revoke button: spec grants have no
+    // active revocation (ADR-0012).
+    await waitForMessages(stack.telegram, 2);
+    const sighting = stack.telegram.sentMessages[1];
+    expect(sighting.disable_notification).toBe(true);
+    expect(sighting.text).toContain("免审");
+    expect(sighting.reply_markup?.inline_keyboard.flat() ?? []).toHaveLength(0);
+
+    // Inline code is covered by the same spec grant (Q25).
+    const inlineKeys = await clientKeys();
+    const inline = requestBody({
+      repo: "github.com/another/repo",
+      spec: SPEC,
+      command_argv: ["sh", "-c", "echo $EXAMPLE_TOKEN"],
+    }, inlineKeys.publicKeyJwk);
+    const inlineFast = await postRequest(stack, inline, second.token);
+    expect(inlineFast.body.approved).toBe(true);
+    expect(inlineFast.body.grant_reused).toBe(true);
+    expect(await decryptCredentialEnvelope(inlineFast.body.credential_envelope, inlineKeys.privateKey, inline.request_id as string))
+      .toEqual({ EXAMPLE_TOKEN: "example-secret-value" });
+    await waitForMessages(stack.telegram, 3);
+    expect(stack.telegram.sentMessages[2].disable_notification).toBe(true);
+  }, 20_000);
+
+  test("containment: an unlisted field, a missing spec, and an expired grant all ask again", async () => {
+    const stack = await startStack();
+    const pending = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 1);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":approve"), OWNER);
+    expect((await pending).body.approved).toBe(true);
+
+    // A field this spec never approved: parks, and the ordinary card says where
+    // the request came from.
+    const unlisted = postRequest(stack, requestBody({
+      spec: SPEC,
+      items: [{ name: "Example API", bindings: [{ field: "username", env: "EXAMPLE_USER" }] }],
+    }, (await clientKeys()).publicKeyJwk));
+    await waitForMessages(stack.telegram, 2);
+    expect(stack.telegram.sentMessages[1].text).toContain(`来自 spec <code>${SPEC}</code>`);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 1, ":deny"), OWNER);
+    expect((await unlisted).body).toEqual({ approved: false, denied_reason: "denied" });
+
+    // No SECRETARY_SPEC/spec: the password is covered by a spec grant, but a
+    // request that does not carry the reference must not use it.
+    const withoutSpec = postRequest(stack, requestBody({
+      repo: "github.com/another/repo",
+      command_argv: ["deploy-tool", "run"],
+    }, (await clientKeys()).publicKeyJwk));
+    await waitForMessages(stack.telegram, 3);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 2, ":deny"), OWNER);
+    expect((await withoutSpec).body).toEqual({ approved: false, denied_reason: "denied" });
+
+    // Expiry is a clock fact: push it into the past and the same call parks.
+    stack.db.run("UPDATE secret_spec_grants SET expires_at = ? WHERE spec = ?", [Date.now() - 1_000, SPEC]);
+    const expired = postRequest(stack, requestBody({
+      spec: SPEC,
+      command_argv: ["expired-tool", "run"],
+    }, (await clientKeys()).publicKeyJwk));
+    await waitForMessages(stack.telegram, 4);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 3, ":deny"), OWNER);
+    expect((await expired).body).toEqual({ approved: false, denied_reason: "denied" });
+
+    const status = await getSpecStatus(stack, SPEC);
+    expect(status.body.approved).toEqual([]);
+  }, 20_000);
+
+  test("a spec approval whose units are all covered returns approved without another card", async () => {
+    const stack = await startStack();
+    const first = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 1);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":approve"), OWNER);
+    expect((await first).body.approved).toBe(true);
+
+    const second = await postSpecApproval(stack, specApprovalBody());
+    expect(second.status).toBe(200);
+    expect(second.body.approved).toBe(true);
+    expect(Date.parse(second.body.expires_at)).toBeGreaterThan(Date.now() + 6.9 * 24 * 3600 * 1000);
+    await Bun.sleep(100);
+    expect(stack.telegram.sentMessages).toHaveLength(1);
+  }, 20_000);
+
+  test("denied and timed-out spec requests are reported under denied with a decision time", async () => {
+    const stack = await startStack({ approvalTimeoutMs: 600 });
+    const denied = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 1);
+    // While parked, status lists it as pending with the request id and deadline.
+    const pendingStatus = await getSpecStatus(stack, SPEC);
+    expect(pendingStatus.body.pending).toHaveLength(1);
+    expect(pendingStatus.body.pending[0]).toMatchObject({ item: "Example API", field: "password" });
+    expect(pendingStatus.body.pending[0].request_id).toBeString();
+    expect(pendingStatus.body.pending[0].deadline).toBeString();
+
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":deny"), OWNER);
+    expect((await denied).body).toEqual({ approved: false, reason: "denied" });
+
+    const timedOut = await postSpecApproval(stack, specApprovalBody({
+      items: [{ name: "Example API", fields: ["username"] }],
+    }));
+    expect(timedOut.body).toEqual({ approved: false, reason: "timeout" });
+
+    const status = await getSpecStatus(stack, SPEC);
+    expect(status.body.approved).toEqual([]);
+    expect(status.body.pending).toEqual([]);
+    expect(status.body.denied).toEqual(expect.arrayContaining([
+      expect.objectContaining({ item: "Example API", field: "password", decided_at: expect.any(String) }),
+      expect.objectContaining({ item: "Example API", field: "username", decided_at: expect.any(String) }),
+    ]));
+  }, 20_000);
+
+  test("a mixed Grant + spec hit tells the Owner the revoke button leaves the spec authorization in place", async () => {
+    const stack = await startStack();
+    // Both units covered by an ordinary Grant first…
+    const ordinary = postRequest(stack, requestBody({
+      items: [{
+        name: "Example API",
+        bindings: [
+          { field: "password", env: "EXAMPLE_TOKEN" },
+          { field: "username", env: "EXAMPLE_USER" },
+        ],
+      }],
+    }, (await clientKeys()).publicKeyJwk));
+    await waitForMessages(stack.telegram, 1);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":approve_1h"), OWNER);
+    expect((await ordinary).body.approved).toBe(true);
+    // …and username ALSO covered by the spec. The selected hit for username is
+    // the Grant, but revoking it must not hide the spec coverage underneath.
+    const specPending = postSpecApproval(stack, specApprovalBody({
+      items: [{ name: "Example API", fields: ["username"] }],
+    }));
+    await waitForMessages(stack.telegram, 2);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 1, ":approve"), OWNER);
+    expect((await specPending).body.approved).toBe(true);
+
+    const body = requestBody({
+      spec: SPEC,
+      command_argv: ["mixed-coverage-tool", "run"],
+      items: [{
+        name: "Example API",
+        bindings: [
+          { field: "password", env: "EXAMPLE_TOKEN" },
+          { field: "username", env: "EXAMPLE_USER" },
+        ],
+      }],
+    }, (await clientKeys()).publicKeyJwk);
+    const fast = await postRequest(stack, body);
+    expect(fast.body.grant_reused).toBe(true);
+
+    await waitForMessages(stack.telegram, 3);
+    const sighting = stack.telegram.sentMessages[2];
+    expect(sighting.disable_notification).toBe(true);
+    expect(sighting.text).toContain("另有 spec");
+    expect(sighting.text).toContain(SPEC);
+    expect(sighting.text).toContain("Example API.username");
+    expect(sighting.text).toContain("吊销按钮不影响 spec 授权");
+    // The ordinary row is still revocable, so the button stays.
+    expect(sighting.reply_markup?.inline_keyboard.flat().length ?? 0).toBeGreaterThan(0);
+  }, 20_000);
+
+  test("two HTTP deliveries of one request_id share one card instead of 500ing", async () => {
+    const stack = await startStack({ vaultResolveDelayMs: 100 });
+    const body = specApprovalBody();
+    // Both deliveries must be in preflight at once for the old race to show.
+    const first = postSpecApproval(stack, body);
+    const second = postSpecApproval(stack, body);
+    await waitForMessages(stack.telegram, 1);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":approve"), OWNER);
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(a.body.approved).toBe(true);
+    expect(b.body.approved).toBe(true);
+    expect(stack.telegram.sentMessages).toHaveLength(1);
+  }, 20_000);
+
+  test("a denied renewal shows in both approved (old grant) and denied, until the next approval", async () => {
+    const stack = await startStack();
+    const initial = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 1);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 0, ":approve"), OWNER);
+    expect((await initial).body.approved).toBe(true);
+
+    // Age the grant to one day left: the next ask is a renewal, not a fresh
+    // grant, and a refusal must not hide the still-live old authorization.
+    stack.db.run(
+      "UPDATE secret_spec_grants SET expires_at = ? WHERE spec = ?",
+      [Date.now() + 24 * 60 * 60 * 1000, SPEC],
+    );
+    const renewal = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 2);
+    // The old grant is still approved while the renewal ask is pending: status
+    // reports both rather than hiding one behind the other.
+    const whilePending = await getSpecStatus(stack, SPEC);
+    expect(whilePending.body.approved).toHaveLength(1);
+    expect(whilePending.body.pending).toEqual([
+      expect.objectContaining({ item: "Example API", field: "password" }),
+    ]);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 1, ":deny"), OWNER);
+    expect((await renewal).body).toEqual({ approved: false, reason: "denied" });
+
+    const deniedStatus = await getSpecStatus(stack, SPEC);
+    expect(deniedStatus.body.approved).toHaveLength(1);
+    expect(deniedStatus.body.approved[0]).toMatchObject({ item: "Example API", field: "password" });
+    expect(deniedStatus.body.approved[0].remaining_seconds).toBeGreaterThan(85_000);
+    expect(deniedStatus.body.approved[0].remaining_seconds).toBeLessThanOrEqual(86_400);
+    expect(deniedStatus.body.denied).toEqual([
+      expect.objectContaining({ item: "Example API", field: "password" }),
+    ]);
+
+    // A later approval becomes the latest Ask, so the denial clears.
+    const retried = postSpecApproval(stack, specApprovalBody());
+    await waitForMessages(stack.telegram, 3);
+    stack.telegram.pressButton(firstCallback(stack.telegram, 2, ":approve"), OWNER);
+    expect((await retried).body.approved).toBe(true);
+    const approvedStatus = await getSpecStatus(stack, SPEC);
+    expect(approvedStatus.body.denied).toEqual([]);
+    expect(approvedStatus.body.approved[0].remaining_seconds).toBeGreaterThan(6.9 * 24 * 3600);
+  }, 20_000);
+
+  test("invalid specs and unknown items/fields are 400s", async () => {
+    const stack = await startStack();
+    const badRequest = await postRequest(stack, requestBody({
+      spec: "Broven/Secretary#25",
+    }, (await clientKeys()).publicKeyJwk));
+    expect(badRequest.status).toBe(400);
+
+    const badApproval = await postSpecApproval(stack, specApprovalBody({ spec: "broven/secretary" }));
+    expect(badApproval.status).toBe(400);
+
+    const badStatus = await getSpecStatus(stack, "Broven/Secretary#25");
+    expect(badStatus.status).toBe(400);
+
+    const unknownItem = await postSpecApproval(stack, specApprovalBody({
+      items: [{ name: "No Such Item", fields: ["password"] }],
+    }));
+    expect(unknownItem.status).toBe(400);
+    expect(unknownItem.body.error).toContain("No Such Item");
+
+    const unknownField = await postSpecApproval(stack, specApprovalBody({
+      items: [{ name: "Example API", fields: ["nope"] }],
+    }));
+    expect(unknownField.status).toBe(400);
+    expect(unknownField.body.error).toContain("nope");
+  }, 20_000);
+});
+
+test("a parked long poll answers with a byte immediately, not after a heartbeat", async () => {
     const stack = await startStack();
     const keys = await clientKeys();
     const abort = new AbortController();

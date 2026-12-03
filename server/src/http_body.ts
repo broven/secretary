@@ -6,26 +6,46 @@
 
 export const MAX_BODY_BYTES = 256 * 1024;
 
-/** Read the request body, throwing as soon as the byte count passes maxBytes. */
+/**
+ * How far past the cap a body is drained before the request is aborted.
+ *
+ * Answering while the peer is still uploading leaves bytes in the pipe; the
+ * server closes the connection, but the client can race its next request onto
+ * it (observed as a follow-up GET receiving the previous 413/400 response).
+ * Draining a bounded slack lets a body that only just exceeds the cap finish
+ * first, so its rejection never races the next request. Anything larger is
+ * still cut off at cap + slack, so the read stays bounded.
+ */
+export const BODY_DRAIN_SLACK_BYTES = 64 * 1024;
+
+/** Read the request body, throwing once it passes maxBytes (+ bounded slack). */
 export async function readBodyLimited(request: Request, maxBytes: number): Promise<string> {
   if (!request.body) return "";
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
+  let overLimit = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
       if (size > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new Error("body too large");
+        overLimit = true;
+        if (size > maxBytes + BODY_DRAIN_SLACK_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error("body too large");
+        }
+        // Drop the bytes (never buffer past the cap) but keep reading until the
+        // peer finishes, then reject above.
+        continue;
       }
       chunks.push(value);
     }
   } finally {
     reader.releaseLock();
   }
+  if (overLimit) throw new Error("body too large");
   const bytes = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) {

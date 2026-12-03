@@ -12,6 +12,8 @@ import { createGrantPage, GRANT_PAGE_PATH } from "./grant_page.ts";
 import { GrantStore, listGrantEntries } from "./grants.ts";
 import { startHttpServer } from "./http.ts";
 import { RequestBroker } from "./requests.ts";
+import { SpecBroker } from "./spec_approvals.ts";
+import { SpecGrantStore } from "./spec_grants.ts";
 import { WriteBroker } from "./writes.ts";
 import { BwVault } from "./vault.ts";
 
@@ -34,6 +36,7 @@ async function main(): Promise<void> {
   const db = new Database(config.db_path, { create: true });
   db.run("PRAGMA journal_mode = WAL");
   const grants = new GrantStore(db);
+  const specs = new SpecGrantStore(db);
   const clients = new ClientRegistry(db);
 
   const vault = new BwVault({
@@ -75,6 +78,16 @@ async function main(): Promise<void> {
   const broker = new RequestBroker({
     vault,
     grants,
+    specs,
+    approver,
+    approvalTimeoutMs: config.approval_timeout_s * 1000,
+    log,
+  });
+
+  const specBroker = new SpecBroker({
+    vault,
+    specs,
+    grants,
     approver,
     approvalTimeoutMs: config.approval_timeout_s * 1000,
     log,
@@ -83,6 +96,7 @@ async function main(): Promise<void> {
   const writes = new WriteBroker({
     vault,
     grants,
+    specs,
     approver,
     placement: config.vault_placement,
     approvalTimeoutMs: config.approval_timeout_s * 1000,
@@ -119,6 +133,7 @@ async function main(): Promise<void> {
     clients,
     broker,
     writes,
+    specs: specBroker,
     vault,
     hostname: config.listen_addr.hostname,
     port: config.listen_addr.port,
@@ -134,6 +149,11 @@ async function main(): Promise<void> {
       grants.sweep();
     } catch (error) {
       log(`grant sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+      specs.sweep();
+    } catch (error) {
+      log(`spec grant sweep failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     try {
       writes.entries.sweep();

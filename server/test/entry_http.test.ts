@@ -9,6 +9,8 @@ import type {
   ApprovalDecision,
   Approver,
   SightingCard,
+  SpecApprovalCard,
+  SpecApprovalDecision,
   WriteCard,
   WriteDecision,
   WriteNote,
@@ -48,6 +50,9 @@ class FakeVault implements Vault {
 class FakeApprover implements Approver {
   notes: WriteNote[] = [];
   async requestApproval(_card: ApprovalCard): Promise<ApprovalDecision> {
+    throw new Error("not used");
+  }
+  async requestSpecApproval(_card: SpecApprovalCard): Promise<SpecApprovalDecision> {
     throw new Error("not used");
   }
   async notifySighting(_card: SightingCard): Promise<void> {}

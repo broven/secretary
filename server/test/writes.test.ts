@@ -8,6 +8,8 @@ import type {
   ApprovalDecision,
   Approver,
   SightingCard,
+  SpecApprovalCard,
+  SpecApprovalDecision,
   WriteCard,
   WriteDecision,
   WriteNote,
@@ -17,6 +19,7 @@ import {
   GrantStore,
   type GrantRevocationSnapshot,
 } from "../src/grants.ts";
+import { SpecGrantStore } from "../src/spec_grants.ts";
 import type { AuthedClient } from "../src/requests.ts";
 import type { BwItem, SecretField, Vault, VaultItemSnapshot } from "../src/vault.ts";
 import { howToGetOf, itemFieldValue, safeFields, snapshotItemsNamed } from "../src/vault.ts";
@@ -78,6 +81,9 @@ class FakeApprover implements Approver {
   async requestApproval(_card: ApprovalCard): Promise<ApprovalDecision> {
     throw new Error("not used");
   }
+  async requestSpecApproval(_card: SpecApprovalCard): Promise<SpecApprovalDecision> {
+    throw new Error("not used");
+  }
   async notifySighting(_card: SightingCard): Promise<void> {}
   async requestWriteApproval(card: WriteCard): Promise<WriteDecision> {
     this.cards.push(card);
@@ -114,17 +120,19 @@ function makeBroker(items: BwItem[] = [], placement: ItemPlacement | null = null
   const db = new Database(":memory:");
   dbs.push(db);
   const grants = new GrantStore(db);
+  const specs = new SpecGrantStore(db);
   const vault = new FakeVault(items);
   const approver = new FakeApprover();
   const broker = new WriteBroker({
     vault,
     grants,
+    specs,
     approver,
     placement,
     approvalTimeoutMs: 1_000,
     entryTtlMs: 10_000,
   });
-  return { broker, vault, approver, grants };
+  return { broker, vault, approver, grants, specs };
 }
 
 function body(extra: Record<string, unknown>): Record<string, unknown> {
@@ -843,6 +851,50 @@ describe("update", () => {
 });
 
 describe("remove", () => {
+  test("removing an item also deletes spec grants that pointed at it", async () => {
+    const { broker, specs } = makeBroker([loginItem()]);
+    const spec = "acme/site#42";
+    specs.save(
+      spec,
+      [
+        { item_id: ITEM_ID, item: "Acme Prod", field: "password" },
+        { item_id: ITEM_ID, item: "Acme Prod", field: "username" },
+      ],
+      uuid(7),
+      "owner",
+      new Date().toISOString(),
+    );
+    expect(specs.status(spec).approved).toHaveLength(2);
+
+    const result = await broker.handle(body({ operation: "remove", item: "Acme Prod" }), CLIENT);
+    expect(result.status).toBe("applied");
+    expect(specs.status(spec).approved).toEqual([]);
+  });
+
+  test("removing one field deletes only the spec grant for that field", async () => {
+    const { broker, specs } = makeBroker([loginItem()]);
+    const spec = "acme/site#42";
+    specs.save(
+      spec,
+      [
+        { item_id: ITEM_ID, item: "Acme Prod", field: "password" },
+        { item_id: ITEM_ID, item: "Acme Prod", field: "username" },
+      ],
+      uuid(8),
+      "owner",
+      new Date().toISOString(),
+    );
+
+    const result = await broker.handle(
+      body({ operation: "remove", item: "Acme Prod", field: "password" }),
+      CLIENT,
+    );
+    expect(result.status).toBe("applied");
+    expect(specs.status(spec).approved).toEqual([
+      expect.objectContaining({ item: "Acme Prod", field: "username" }),
+    ]);
+  });
+
   test("removing an item trashes it and revokes the grants that pointed at it", async () => {
     const { broker, vault, approver, grants } = makeBroker([loginItem()]);
     grants.save(
