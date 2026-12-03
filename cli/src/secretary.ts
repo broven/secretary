@@ -56,6 +56,12 @@ const HEADER_TIMEOUT_MS = 30_000;
  * even if it ever stops.
  */
 const APPROVAL_WAIT_MS = 75_000;
+/**
+ * Optional override for the CLI's own wait (100 ms–10 min). It can only make
+ * the client give up sooner; it never extends the Broker's window. The wrapper
+ * allowlists it so an agent harness with a shorter command timeout can adapt.
+ */
+export const APPROVAL_WAIT_ENV = "SECRETARY_APPROVAL_WAIT_MS";
 /** Exit code for "the Owner has not answered yet" — distinct from a real failure. */
 const EXIT_PENDING_APPROVAL = 75;
 // The broker rejects bodies over 256 KiB; leave headroom for encoding.
@@ -209,6 +215,16 @@ export function normalizeSpecReference(value: unknown): string {
     throw new Error(`spec 引用无效：${String(value ?? "")}（应为小写 owner/repo#N，如 acme/site#42）`);
   }
   return spec;
+}
+
+function approvalWaitMs(env: Record<string, string | undefined>): number {
+  const raw = env[APPROVAL_WAIT_ENV]?.trim();
+  if (!raw) return APPROVAL_WAIT_MS;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 100 || value > 10 * 60_000) {
+    throw new Error(`${APPROVAL_WAIT_ENV} 必须是 100–600000 之间的整数毫秒`);
+  }
+  return value;
 }
 
 function isReservedEnv(name: string): boolean {
@@ -1542,12 +1558,13 @@ async function runSpec(
   };
   if (JSON.stringify(body).length > MAX_REQUEST_BODY_BYTES) throw new Error("请求体过大");
 
+  const waitMs = approvalWaitMs(deps.env);
   deps.stderr(`正在为 spec ${invocation.spec} 申请 7 天免审授权…`);
   const raw: unknown = await brokerJson(deps, config.token, new URL(`${config.url}/v1/spec-approvals`), {
     method: "POST",
     body,
     timeoutMs: HEADER_TIMEOUT_MS,
-    bodyTimeoutMsFromResponse: () => APPROVAL_WAIT_MS,
+    bodyTimeoutMsFromResponse: () => waitMs,
     // Same contract as exec for the long poll, but the phase matters: a
     // timeout before the first response byte cannot claim the card is live,
     // because we never learned whether the broker received the request.
@@ -1672,6 +1689,7 @@ export async function main(args: string[], deps: ClientDeps = defaultDeps): Prom
       throw new Error("请求体过大（命令 argv 或条目过多）；请缩短命令或拆分请求");
     }
 
+    const waitMs = approvalWaitMs(deps.env);
     deps.stderr("正在向 secretary 申请密钥（无有效授权时会推 Telegram 审批）…");
     let interrupted = false;
     const operationAbort = new AbortController();
@@ -1689,7 +1707,7 @@ export async function main(args: string[], deps: ClientDeps = defaultDeps): Prom
         // would mean outwaiting the agent harness that spawned us, and a
         // harness-killed command reports nothing at all.
         timeoutMs: HEADER_TIMEOUT_MS,
-        bodyTimeoutMsFromResponse: () => APPROVAL_WAIT_MS,
+        bodyTimeoutMsFromResponse: () => waitMs,
         signal: operationAbort.signal,
         // Fail closed, never resend: the request may already have reached the
         // broker (an identical resend would be idempotent server-side via
