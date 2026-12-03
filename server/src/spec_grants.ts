@@ -322,10 +322,14 @@ export class SpecGrantStore {
     if (status !== "approved" && status !== "denied" && status !== "timeout" && status !== "error") {
       throw new Error("invalid spec request status");
     }
-    this.db.run(
+    const result = this.db.run(
       `UPDATE ${SPEC_REQUEST_TABLE} SET status = ?, decided_at = ? WHERE request_id = ? AND status = 'pending'`,
       [status, decidedAt ?? new Date(this.now()).toISOString(), requestId],
     );
+    // The caller (notably the approve transaction) relies on settlement being
+    // real: a missing/already-settled row must roll the transaction back rather
+    // than commit a grant whose request will later look timed out.
+    if (result.changes !== 1) throw new Error("spec request is not pending");
   }
 
   /**

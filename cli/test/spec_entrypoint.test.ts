@@ -4,7 +4,8 @@
 // within the CLI's long-poll window.
 
 import { afterEach, expect, test } from "bun:test";
-import { join } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 const REPO_ROOT = new URL("../..", import.meta.url).pathname.replace(/\/$/, "");
 const WRAPPER = join(REPO_ROOT, "cli", "scripts", "secretary");
@@ -22,8 +23,15 @@ afterEach(() => {
   server = undefined;
 });
 
-/** Compile the real binary the real wrapper execs. */
+let coreBuild: Promise<void> | undefined;
+
+/** Compile the real binary the real wrapper execs (once per test process). */
+function ensureCore(): Promise<void> {
+  return coreBuild ??= buildCore();
+}
+
 async function buildCore(): Promise<void> {
+  await mkdir(dirname(CORE), { recursive: true });
   const child = Bun.spawn([
     "bun", "build", "--compile",
     "--define", 'SECRETARY_BUILD_VERSION="test"',
@@ -61,7 +69,7 @@ async function runCli(
   url: string,
   options: { waitMs: number; hardTimeoutMs?: number } = { waitMs: 500 },
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
-  await buildCore();
+  await ensureCore();
   const child = Bun.spawn([
     WRAPPER, "spec", "approve", SPEC,
     "--item", "Example API", "password",
