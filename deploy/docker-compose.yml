@@ -35,8 +35,11 @@ services:
       # give the Owner's own account visibility of what agents store.
       VAULT_ORG_ID: ${VAULT_ORG_ID:-}
       VAULT_COLLECTION_ID: ${VAULT_COLLECTION_ID:-}
-      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
-      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS}
+      APPROVER_MODE: ${APPROVER_MODE:-telegram}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
+      APPROVER_WEBHOOK_URL: ${APPROVER_WEBHOOK_URL:-}
+      APPROVER_WEBHOOK_SECRET: ${APPROVER_WEBHOOK_SECRET:-}
       # Optional tuning; empty means the broker defaults (300 / 60 / 600).
       APPROVAL_TIMEOUT_S: ${APPROVAL_TIMEOUT_S:-}
       SYNC_MAX_AGE_S: ${SYNC_MAX_AGE_S:-}
@@ -54,7 +57,7 @@ services:
       BW_CLIENTID_FILE: /run/secrets/bw_clientid
       BW_CLIENTSECRET_FILE: /run/secrets/bw_clientsecret
       BW_PASSWORD_FILE: /run/secrets/bw_password
-      TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_bot_token
+      TELEGRAM_BOT_TOKEN_FILE: ${TELEGRAM_BOT_TOKEN_FILE:-/run/secrets/telegram_bot_token}
       # Plain-env alternative: remove the _FILE lines above (setting both is
       # a config error) and the secrets blocks, then uncomment:
       # BW_CLIENTID: ${BW_CLIENTID}

@@ -14,6 +14,7 @@ import {
   renderEntryGone,
   renderEntryPage,
 } from "./entry.ts";
+import type { WebhookApprover } from "./approver_webhook.ts";
 import type { ClientRegistry } from "./clients.ts";
 import { GRANT_PAGE_PATH, type GrantPageHandler } from "./grant_page.ts";
 import { MAX_BODY_BYTES, readBodyLimited, readFormBodyLimited } from "./http_body.ts";
@@ -33,6 +34,8 @@ export type HttpDeps = {
   approvalTimeoutMs?: number;
   /** Built in main.ts; when absent the /repo-grants route is a plain 404. */
   grantPage?: GrantPageHandler;
+  /** Present when APPROVER_MODE=webhook; mounts /v1/approver/* callback API. */
+  webhookApprover?: WebhookApprover;
   log?: (message: string) => void;
 };
 
@@ -230,6 +233,105 @@ async function handleEntry(
   return html(200, renderEntryDone(draft.item));
 }
 
+async function handleWebhookApprover(
+  url: URL,
+  request: Request,
+  approver: WebhookApprover,
+  log: (message: string) => void,
+): Promise<Response> {
+  const token = bearerToken(request);
+  if (!approver.authenticateCallback(token)) {
+    return json(401, { error: "unauthorized" });
+  }
+
+  if (url.pathname === "/v1/approver/pending" && request.method === "GET") {
+    return json(200, { pending: approver.listPending() });
+  }
+
+  if (url.pathname === "/v1/approver/grants" && request.method === "GET") {
+    try {
+      const grants = await approver.listGrants();
+      return json(200, { grants });
+    } catch (error) {
+      log(`approver grants list failed: ${error instanceof Error ? error.message : String(error)}`);
+      return json(500, { error: "grants unavailable" });
+    }
+  }
+
+  if (url.pathname === "/v1/approver/grants/revoke" && request.method === "POST") {
+    const body = await readJsonBody(request);
+    if ("error" in body) return json(body.status, { error: body.error }, body.close === true);
+    if (!body.value || typeof body.value !== "object" || Array.isArray(body.value)) {
+      return json(400, { error: "invalid JSON object" });
+    }
+    const payload = body.value as Record<string, unknown>;
+    const scopeRaw = payload.scope ?? "all";
+    if (scopeRaw !== "all" && scopeRaw !== "inline") {
+      return json(400, { error: "scope must be \"all\" or \"inline\"" });
+    }
+    const approvalId = typeof payload.approval_id === "string" ? payload.approval_id.trim() : "";
+    const sightingId = typeof payload.sighting_id === "string" ? payload.sighting_id.trim() : "";
+    if ((!approvalId && !sightingId) || (approvalId && sightingId)) {
+      return json(400, { error: "provide exactly one of approval_id or sighting_id" });
+    }
+    try {
+      if (approvalId) {
+        const removed = await approver.revokeByApproval(approvalId, scopeRaw);
+        return json(200, { ok: true, removed });
+      }
+      const removed = await approver.revokeBySighting(sightingId, scopeRaw);
+      if (removed === null) {
+        return json(404, { error: "sighting handle not found" });
+      }
+      return json(200, { ok: true, removed });
+    } catch (error) {
+      log(`approver grant revoke failed: ${error instanceof Error ? error.message : String(error)}`);
+      return json(500, { error: "revoke failed" });
+    }
+  }
+
+  const requestDecide = url.pathname.match(/^\/v1\/approver\/requests\/([^/]+)\/decide$/);
+  if (requestDecide && request.method === "POST") {
+    const body = await readJsonBody(request);
+    if ("error" in body) return json(body.status, { error: body.error }, body.close === true);
+    if (!body.value || typeof body.value !== "object" || Array.isArray(body.value)) {
+      return json(400, { error: "invalid JSON object" });
+    }
+    const payload = body.value as Record<string, unknown>;
+    const id = decodeURIComponent(requestDecide[1]);
+    const outcome = approver.decideApproval(id, {
+      approved: payload.approved as boolean,
+      ttl: payload.ttl as never,
+      decided_by: payload.decided_by as string | undefined,
+    });
+    if (!outcome.ok) {
+      return json(outcome.code === "not_found" ? 404 : 400, { error: outcome.message });
+    }
+    return json(200, { ok: true });
+  }
+
+  const writeDecide = url.pathname.match(/^\/v1\/approver\/writes\/([^/]+)\/decide$/);
+  if (writeDecide && request.method === "POST") {
+    const body = await readJsonBody(request);
+    if ("error" in body) return json(body.status, { error: body.error }, body.close === true);
+    if (!body.value || typeof body.value !== "object" || Array.isArray(body.value)) {
+      return json(400, { error: "invalid JSON object" });
+    }
+    const payload = body.value as Record<string, unknown>;
+    const id = decodeURIComponent(writeDecide[1]);
+    const outcome = approver.decideWrite(id, {
+      approved: payload.approved as boolean,
+      decided_by: payload.decided_by as string | undefined,
+    });
+    if (!outcome.ok) {
+      return json(outcome.code === "not_found" ? 404 : 400, { error: outcome.message });
+    }
+    return json(200, { ok: true });
+  }
+
+  return json(404, { error: "not found" });
+}
+
 export function startHttpServer(deps: HttpDeps) {
   const log = deps.log ?? ((message: string) => console.log(message));
   const server = Bun.serve({
@@ -252,6 +354,13 @@ export function startHttpServer(deps: HttpDeps) {
       if (url.pathname === GRANT_PAGE_PATH || url.pathname === `${GRANT_PAGE_PATH}/`) {
         if (!deps.grantPage) return json(404, { error: "not found" });
         return deps.grantPage.handle(request, url);
+      }
+
+      // External approver callback API (APPROVER_MODE=webhook). Authenticated
+      // strictly with APPROVER_WEBHOOK_SECRET, never with ordinary client tokens.
+      if (url.pathname === "/v1/approver" || url.pathname.startsWith("/v1/approver/")) {
+        if (!deps.webhookApprover) return json(404, { error: "not found" });
+        return handleWebhookApprover(url, request, deps.webhookApprover, log);
       }
 
       const token = bearerToken(request);
