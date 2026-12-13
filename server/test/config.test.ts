@@ -105,6 +105,44 @@ describe("loadConfig", () => {
     })).toThrow("TELEGRAM_BOT_TOKEN");
   });
 
+  test("webhook approver mode skips telegram settings and validates webhook url/secret", () => {
+    const {
+      TELEGRAM_BOT_TOKEN: _tok,
+      TELEGRAM_CHAT_ID: _chat,
+      TELEGRAM_ALLOWED_USER_IDS: _ids,
+      ...noTelegram
+    } = BASE_ENV;
+    const validSecret = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+
+    expect(() => loadConfig({ ...noTelegram, APPROVER_MODE: "unknown" })).toThrow("APPROVER_MODE");
+    expect(() => loadConfig({ ...noTelegram, APPROVER_MODE: "webhook" })).toThrow("APPROVER_WEBHOOK_URL");
+    expect(() => loadConfig({
+      ...noTelegram,
+      APPROVER_MODE: "webhook",
+      APPROVER_WEBHOOK_URL: "ftp://bad.example/hook",
+      APPROVER_WEBHOOK_SECRET: validSecret,
+    })).toThrow("APPROVER_WEBHOOK_URL");
+    expect(() => loadConfig({
+      ...noTelegram,
+      APPROVER_MODE: "webhook",
+      APPROVER_WEBHOOK_URL: "http://127.0.0.1:8646/webhook",
+      APPROVER_WEBHOOK_SECRET: "too-short",
+    })).toThrow("openssl rand -hex 32");
+
+    const cfg = loadConfig({
+      ...noTelegram,
+      APPROVER_MODE: "webhook",
+      APPROVER_WEBHOOK_URL: "http://127.0.0.1:8646/webhook",
+      APPROVER_WEBHOOK_SECRET: validSecret,
+      // Even a dangling TELEGRAM_BOT_TOKEN_FILE is ignored in webhook mode.
+      TELEGRAM_BOT_TOKEN_FILE: "/nonexistent/telegram_bot_token",
+    });
+    expect(cfg.approver_mode).toBe("webhook");
+    expect(cfg.approver_webhook_url).toBe("http://127.0.0.1:8646/webhook");
+    expect(cfg.approver_webhook_secret).toBe(validSecret);
+    expect(cfg.telegram_bot_token).toBe("");
+  });
+
   test("the Repo Grants page is off by default and its public base URL is validated", () => {
     const base = loadConfig(BASE_ENV);
     expect(base.grant_page_token).toBe("");

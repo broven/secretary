@@ -5,6 +5,8 @@
 
 import { readFileSync } from "node:fs";
 
+export type ApproverMode = "telegram" | "webhook";
+
 export type BrokerConfig = {
   vault_url: string;
   /**
@@ -18,9 +20,12 @@ export type BrokerConfig = {
   bw_clientsecret: string;
   bw_email: string;
   bw_password: string;
+  approver_mode: ApproverMode;
   telegram_bot_token: string;
   telegram_chat_id: string;
   telegram_allowed_user_ids: number[];
+  approver_webhook_url: string;
+  approver_webhook_secret: string;
   approval_timeout_s: number;
   /** How long an Entry Form link stays usable. The link IS the capability
    * (ADR-0004), so this window is the main thing bounding a leaked one. */
@@ -60,6 +65,8 @@ export const MAX_APPROVAL_CARDS = 20;
 export const DEFAULT_SYNC_MAX_AGE_S = 60;
 /** A fixed page token is a password; below this it is guessable. */
 export const MIN_GRANT_PAGE_TOKEN_LENGTH = 32;
+/** Shared secret for signing webhook deliveries and authenticating callbacks. */
+export const MIN_WEBHOOK_SECRET_LENGTH = 32;
 // The Owner routinely follows an Item's How-to-get to a console, generates the
 // credential, and only then fills the form (ADR-0007).
 export const DEFAULT_ENTRY_TTL_S = 1800;
@@ -202,8 +209,30 @@ export function parseVaultUrl(value: string): string {
   return url.toString().replace(/\/$/, "");
 }
 
+export function parseApproverMode(value: string): ApproverMode {
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (!raw || raw === "telegram") return "telegram";
+  if (raw === "webhook") return "webhook";
+  throw new Error(`APPROVER_MODE must be "telegram" or "webhook", got: ${value}`);
+}
+
+export function parseApproverWebhookUrl(value: string): string {
+  const raw = requireValue(String(value ?? "").trim(), "APPROVER_WEBHOOK_URL");
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`APPROVER_WEBHOOK_URL invalid: ${raw}`);
+  }
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.hash) {
+    throw new Error("APPROVER_WEBHOOK_URL must be an http(s) URL without credentials or fragment");
+  }
+  return url.toString();
+}
+
 export function loadConfig(env: Env = process.env): BrokerConfig {
   const devAutoApprove = env.SECRETARY_DEV_AUTO_APPROVE === "1" && env.NODE_ENV !== "production";
+  const approverMode = parseApproverMode(env.APPROVER_MODE ?? "");
   const grantPageToken = readSecretEnv(env, "GRANT_PAGE_TOKEN");
   // A fixed page token is a password: a short one is guessable and this page
   // can mint permanent all-clients grants. Refuse at startup, not at use.
@@ -213,14 +242,29 @@ export function loadConfig(env: Env = process.env): BrokerConfig {
       "generate one with: openssl rand -hex 32",
     );
   }
-  const telegramBotToken = readSecretEnv(env, "TELEGRAM_BOT_TOKEN");
+  const telegramBotToken = approverMode === "telegram" ? readSecretEnv(env, "TELEGRAM_BOT_TOKEN") : "";
   const telegramChatId = (env.TELEGRAM_CHAT_ID ?? "").trim();
   const telegramAllowedUserIds = parseAllowedUserIds(env.TELEGRAM_ALLOWED_USER_IDS ?? "");
+  const rawWebhookUrl = (env.APPROVER_WEBHOOK_URL ?? "").trim();
+  const approverWebhookSecret = approverMode === "webhook" ? readSecretEnv(env, "APPROVER_WEBHOOK_SECRET") : "";
+  let approverWebhookUrl = "";
+
   if (!devAutoApprove) {
-    requireValue(telegramBotToken, "TELEGRAM_BOT_TOKEN");
-    requireValue(telegramChatId, "TELEGRAM_CHAT_ID");
-    if (telegramAllowedUserIds.length === 0) {
-      throw new Error("Missing required configuration: TELEGRAM_ALLOWED_USER_IDS");
+    if (approverMode === "telegram") {
+      requireValue(telegramBotToken, "TELEGRAM_BOT_TOKEN");
+      requireValue(telegramChatId, "TELEGRAM_CHAT_ID");
+      if (telegramAllowedUserIds.length === 0) {
+        throw new Error("Missing required configuration: TELEGRAM_ALLOWED_USER_IDS");
+      }
+    } else {
+      approverWebhookUrl = parseApproverWebhookUrl(rawWebhookUrl);
+      requireValue(approverWebhookSecret, "APPROVER_WEBHOOK_SECRET");
+      if (approverWebhookSecret.length < MIN_WEBHOOK_SECRET_LENGTH) {
+        throw new Error(
+          `APPROVER_WEBHOOK_SECRET must be at least ${MIN_WEBHOOK_SECRET_LENGTH} characters; ` +
+          "generate one with: openssl rand -hex 32",
+        );
+      }
     }
   }
   return {
@@ -230,9 +274,12 @@ export function loadConfig(env: Env = process.env): BrokerConfig {
     bw_clientsecret: requireValue(readSecretEnv(env, "BW_CLIENTSECRET"), "BW_CLIENTSECRET"),
     bw_email: requireValue((env.BW_EMAIL ?? "").trim(), "BW_EMAIL"),
     bw_password: requireValue(readSecretEnv(env, "BW_PASSWORD"), "BW_PASSWORD"),
+    approver_mode: approverMode,
     telegram_bot_token: telegramBotToken,
     telegram_chat_id: telegramChatId,
     telegram_allowed_user_ids: telegramAllowedUserIds,
+    approver_webhook_url: approverWebhookUrl,
+    approver_webhook_secret: approverWebhookSecret,
     approval_timeout_s: parseBoundedInt(
       (env.APPROVAL_TIMEOUT_S ?? "").trim(),
       "APPROVAL_TIMEOUT_S",

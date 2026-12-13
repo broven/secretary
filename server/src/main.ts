@@ -6,6 +6,7 @@ import { Database } from "bun:sqlite";
 import type { Approver } from "./approver.ts";
 import { createAutoApprover } from "./approver_auto.ts";
 import { TelegramApprover } from "./approver_telegram.ts";
+import { WebhookApprover } from "./approver_webhook.ts";
 import { ClientRegistry } from "./clients.ts";
 import { loadConfig } from "./config.ts";
 import { createGrantPage, GRANT_PAGE_PATH } from "./grant_page.ts";
@@ -48,9 +49,28 @@ async function main(): Promise<void> {
   await vault.start();
 
   let approver: Approver;
+  let webhookApprover: WebhookApprover | undefined;
+  const approverHooks = {
+    onRevoke: (sightingId: string) => grants.revokeByHandle(sightingId),
+    onRevokeInline: (sightingId: string) => grants.revokeInlineByHandle(sightingId),
+    listGrants: () => listGrantEntries(grants, () => vault.itemNames(), log),
+    revokeApproval: (approvalId: string, scope: "all" | "inline") =>
+      scope === "inline" ? grants.revokeApprovalInline(approvalId) : grants.revokeApproval(approvalId),
+  };
+
   if (config.dev_auto_approve) {
     approver = createAutoApprover({ env: process.env, log });
     log("WARNING: SECRETARY_DEV_AUTO_APPROVE=1 — every request will be auto-approved without human review");
+  } else if (config.approver_mode === "webhook") {
+    webhookApprover = new WebhookApprover(
+      {
+        webhookUrl: config.approver_webhook_url,
+        secret: config.approver_webhook_secret,
+      },
+      approverHooks,
+      { log },
+    );
+    approver = webhookApprover;
   } else {
     approver = new TelegramApprover(
       {
@@ -60,13 +80,7 @@ async function main(): Promise<void> {
         approvalCards: config.approval_cards,
         grantPageUrl: config.public_base_url ? `${config.public_base_url}${GRANT_PAGE_PATH}` : undefined,
       },
-      {
-        onRevoke: (sightingId) => grants.revokeByHandle(sightingId),
-        onRevokeInline: (sightingId) => grants.revokeInlineByHandle(sightingId),
-        listGrants: () => listGrantEntries(grants, () => vault.itemNames(), log),
-        revokeApproval: (approvalId, scope) =>
-          scope === "inline" ? grants.revokeApprovalInline(approvalId) : grants.revokeApproval(approvalId),
-      },
+      approverHooks,
       { log },
     );
   }
@@ -124,6 +138,7 @@ async function main(): Promise<void> {
     port: config.listen_addr.port,
     approvalTimeoutMs: config.approval_timeout_s * 1000,
     grantPage,
+    webhookApprover,
     log,
   });
 
