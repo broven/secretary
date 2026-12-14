@@ -1,0 +1,3 @@
+runtime = "sandbox"
+size = "2C4G"
+note = "日常 bun test 与类型检查用 sandbox 2C4G 即可；跑 mise run smoke（Docker Compose E2E）需升到 vm 4C8G"
