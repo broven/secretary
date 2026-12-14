@@ -7,7 +7,7 @@
 // file must stay a single self-contained module (no imports from server/).
 
 import { lstat, mkdir, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, realpathSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { createHash } from "node:crypto";
 import { basename, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
@@ -1086,7 +1086,7 @@ const SCRIPT_INTERPRETER_BINARIES = new Set([
   "python", "python3", "node", "bun", "deno", "perl", "ruby", "php",
 ]);
 const SECRET_FILE_BASENAME = /^\.env(\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|id_rsa|id_ed25519|credentials\.json$/i;
-const CONTROL_CHARS_INLINE = /[\u0000-\u001f\u007f]/;
+const CONTROL_CHARS_INLINE = /[\u0000-\u001f\u007f]/g;
 const PREVIEW_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 
 function sanitizeShortField(value: string | undefined, maxLen: number): string | undefined {
@@ -1450,7 +1450,7 @@ export function collectCallerContext(
 
   let orcaBot = sanitizeShortField(env.ORCA_BOT, EXEC_CALLER_FIELD_MAX);
   if (!orcaBot) {
-    const orcaMatch = canonicalCwd.match(/(?:^|\/)orca-bots\/([^/]+)(?:\/|$)/);
+    const orcaMatch = canonicalCwd.match(/(?:^|\/)(?:\.orca\/bots|orca-bots)\/([^/]+)(?:\/|$)/);
     if (orcaMatch) orcaBot = sanitizeShortField(orcaMatch[1], EXEC_CALLER_FIELD_MAX);
   }
   if (orcaBot) caller.orca_bot = orcaBot;
@@ -1536,8 +1536,10 @@ function collectDefaultGitInfo(cwd: string): GitInfo | undefined {
     });
     return result.exitCode === 0 ? result.stdout.toString().trim() : undefined;
   };
-  const toplevel = runGit(["rev-parse", "--show-toplevel"]);
-  if (!toplevel) return undefined;
+  const rawToplevel = runGit(["rev-parse", "--show-toplevel"]);
+  if (!rawToplevel) return undefined;
+  let toplevel = rawToplevel;
+  try { toplevel = realpathSync(rawToplevel); } catch { /* keep raw */ }
   const commit = runGit(["rev-parse", "HEAD"], toplevel);
   if (!commit) return undefined;
   const branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"], toplevel) || "HEAD";
