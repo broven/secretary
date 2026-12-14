@@ -33,6 +33,72 @@ export function secretGrantTtlHours(ttl: SecretGrantTtl): number | null {
 export type WireBinding = { field: SecretField; env: string };
 export type WireItemRequest = { name: string; bindings: WireBinding[] };
 
+export type ScriptGitStatus =
+  | "tracked_clean"
+  | "tracked_dirty"
+  | "untracked"
+  | "outside_repo"
+  | "unknown";
+
+export type ExecScriptContext = {
+  path: string;
+  resolved_path: string;
+  sha256: string;
+  bytes: number;
+  preview: string;
+  truncated: boolean;
+  git_status: ScriptGitStatus;
+};
+
+export type ExecStdinCodeContext = {
+  sha256: string;
+  bytes: number;
+  preview: string;
+  truncated: boolean;
+};
+
+export type ExecCallerContext = {
+  hermes_profile?: string;
+  cotree_tree?: string;
+  cotree_run_id?: string;
+  orca_bot?: string;
+  parent_process?: string;
+};
+
+export type ExecGitContext = {
+  branch: string;
+  commit: string;
+  dirty: boolean;
+  repo_rel_cwd: string;
+};
+
+/** Optional execution context collected by the CLI for L0 policy and L1/L2 approvers. */
+export type ExecContext = {
+  cwd?: string;
+  script?: ExecScriptContext;
+  stdin_code?: ExecStdinCodeContext;
+  caller?: ExecCallerContext;
+  git?: ExecGitContext;
+};
+
+export const EXEC_CONTEXT_LIMITS = {
+  MAX_PATH_LENGTH: 500,
+  MAX_PREVIEW_CHARS: 4096,
+  MAX_SCRIPT_BYTES: 1024 * 1024,
+  MAX_STDIN_CODE_BYTES: 64 * 1024,
+  MAX_CALLER_FIELD_LENGTH: 200,
+  MAX_GIT_BRANCH_LENGTH: 200,
+  MAX_GIT_COMMIT_LENGTH: 64,
+} as const;
+
+export const SCRIPT_GIT_STATUSES: readonly ScriptGitStatus[] = [
+  "tracked_clean",
+  "tracked_dirty",
+  "untracked",
+  "outside_repo",
+  "unknown",
+];
+
 /** POST /v1/requests body. */
 export type RequestBody = {
   /** Client-generated UUID: idempotency key and Envelope AAD binding. */
@@ -48,6 +114,8 @@ export type RequestBody = {
   client_public_key_jwk: JsonWebKey;
   /** Optional cross-check; must match the client the bearer token maps to. */
   client_id?: string;
+  /** Optional execution context snapshot (script/stdin_code/caller/git/cwd). */
+  exec_context?: ExecContext;
 };
 
 export type CredentialEnvelope = {

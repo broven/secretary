@@ -16,9 +16,22 @@ import {
   type SecretGrantIdentity,
   type SecretGrantUnit,
 } from "./grants.ts";
-import type { RequestBody, RequestResult, SecretField, WireBinding, WireItemRequest } from "./types.ts";
+import type {
+  ExecCallerContext,
+  ExecContext,
+  ExecGitContext,
+  ExecScriptContext,
+  ExecStdinCodeContext,
+  RequestBody,
+  RequestResult,
+  ScriptGitStatus,
+  SecretField,
+  WireBinding,
+  WireItemRequest,
+} from "./types.ts";
 import {
   ENV_NAME,
+  EXEC_CONTEXT_LIMITS,
   isReservedSecretEnv,
   isSecretGrantTtl,
   MAX_ARGV_ENTRIES,
@@ -26,6 +39,7 @@ import {
   MAX_ITEMS_PER_REQUEST,
   MAX_REASON_LENGTH,
   MIN_REASON_LENGTH,
+  SCRIPT_GIT_STATUSES,
   secretGrantTtlHours,
   UUID,
   type ApprovalTtl,
@@ -53,25 +67,15 @@ export class RequestError extends Error {
 export const MAX_COMMAND_DISPLAY = 900;
 
 const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"]);
+const STDIN_SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
 
 /**
- * Inline shell / interpreter code detection.
- *
- * These commands are fully visible in argv, so they are not forbidden —
- * forbidding them would just push agents into opaque temp scripts. The price:
- * they are covered only by a Grant's separate inline permission, which the
- * Owner grants explicitly from a card that says so (ADR-0009). Detection is
- * best-effort (the threat model is mistakes, not malice): `env A=1 sh -c ...`
- * is unwrapped and still detected, deliberate evasion is out of scope.
+ * Strip transparent leading `env` wrappers from argv. Returns `null` when an
+ * unrecognized `env` option (such as `-S`) is encountered so callers can fail
+ * closed as inline/unauditable.
  */
-export function isInlineShellCommand(argv: string[]): boolean {
-  if (!Array.isArray(argv) || argv.length === 0) return false;
+function unwrapEnv(argv: string[]): string[] | null {
   let parts = argv;
-  // `env` is the most common transparent wrapper: strip it plus VAR=VAL
-  // assignments and the env options we understand. Anything we cannot fully
-  // parse (notably -S, which re-splits its argument into new words) is treated
-  // as inline shell — fail closed on classification uncertainty rather than
-  // let an evasion form create or reuse Grants.
   while (parts.length > 1 && (parts[0].split("/").pop() || "") === "env") {
     let index = 1;
     let optionsDone = false;
@@ -89,30 +93,181 @@ export function isInlineShellCommand(argv: string[]): boolean {
       } else if (part.startsWith("--unset=") || part.startsWith("--chdir=")) {
         index++;
       } else if (part.startsWith("-")) {
-        return true; // unknown env option (e.g. -S): unauditable, always approve
+        return null; // unknown env option (e.g. -S): unauditable
       } else {
         break; // first non-option word is the wrapped command
       }
     }
-    if (index >= parts.length) return false;
+    if (index >= parts.length) return [];
     parts = parts.slice(index);
   }
+  return parts;
+}
+
+const clusterHas = (flag: string, letters: string): boolean =>
+  /^-[A-Za-z0-9]+$/.test(flag) && [...flag.slice(1)].some((letter) => letters.includes(letter));
+
+/**
+ * Scan interpreter options to determine if the invocation reads code from stdin
+ * (e.g. `python3 -`, `bash -s`, `sh -`, `node -`, `perl -`, `ruby -`, `php -`).
+ * Stops once a script target is reached so trailing script flags like
+ * `python3 script.py --out -` do not trigger false positives.
+ */
+export function isStdinCodeCommand(argv: string[]): boolean {
+  if (!Array.isArray(argv) || argv.length === 0) return false;
+  const parts = unwrapEnv(argv);
+  if (!parts || parts.length === 0) return false;
+  const binary = (parts[0].split("/").pop() || "").toLowerCase();
+  const args = parts.slice(1);
+
+  if (STDIN_SHELL_BINARIES.has(binary)) {
+    let i = 0;
+    while (i < args.length) {
+      const arg = args[i];
+      if (arg === "--") {
+        i++;
+        break;
+      }
+      if (arg === "-") return true;
+      if (clusterHas(arg, "s")) return true;
+      if (arg === "-o" || arg === "+o") {
+        i += 2;
+        continue;
+      }
+      if (arg === "-c" || clusterHas(arg, "c")) return false;
+      if (arg.startsWith("-") || arg.startsWith("+")) {
+        i++;
+        continue;
+      }
+      // First positional arg is the script file, not stdin.
+      return false;
+    }
+    // After `--`, a `-` target still reads from stdin (and bare `sh` / `bash` with no script does too).
+    if (i < args.length) return args[i] === "-";
+    return true;
+  }
+
+  if (binary === "python" || binary === "python3") {
+    const valueFlags = new Set(["-W", "-X", "-m", "-c", "--check-hash-based-pycs"]);
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--") {
+        return args[i + 1] === "-";
+      }
+      if (arg === "-") return true;
+      if (arg === "-m" || arg === "-c" || clusterHas(arg, "cm")) return false;
+      if (valueFlags.has(arg)) {
+        i++;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      // Positional script file reached; subsequent `-` belongs to the script.
+      return false;
+    }
+    return false;
+  }
+
+  if (binary === "node" || binary === "bun" || binary === "deno") {
+    const valueFlags = new Set([
+      "-r", "--require", "--import", "--loader", "--conditions", "-C",
+      "--env-file", "--preload", "--config", "-c", "--eval", "-e", "--print", "-p",
+    ]);
+    let start = 0;
+    // `bun run -` / `deno run -` / `deno eval`
+    if ((binary === "bun" || binary === "deno") && args[0] === "run") {
+      start = 1;
+    }
+    for (let i = start; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--") {
+        return args[i + 1] === "-";
+      }
+      if (arg === "-") return true;
+      if (valueFlags.has(arg)) {
+        i++;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      return false;
+    }
+    return false;
+  }
+
+  if (binary === "perl" || binary === "ruby" || binary === "php") {
+    const valueFlags = binary === "perl"
+      ? new Set(["-I", "-M", "-m", "-e", "-E", "-x", "-C"])
+      : binary === "ruby"
+        ? new Set(["-I", "-r", "-C", "-E", "-e", "-K", "-F"])
+        : new Set(["-c", "-d", "-B", "-R", "-F", "-E", "-r", "-z"]);
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--") {
+        return args[i + 1] === "-";
+      }
+      if (arg === "-") return true;
+      if (binary === "php" && arg === "-f") {
+        return args[i + 1] === "-";
+      }
+      if (valueFlags.has(arg)) {
+        i++;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      return false;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * Inline shell / interpreter code detection.
+ *
+ * These commands are fully visible in argv (or piped over stdin), so they are
+ * not forbidden — forbidding them would just push agents into opaque temp
+ * scripts. The price: they are covered only by a Grant's separate inline
+ * permission, which the Owner grants explicitly from a card that says so
+ * (ADR-0009). Detection is best-effort (the threat model is mistakes, not
+ * malice): `env A=1 sh -c ...` is unwrapped and still detected, deliberate
+ * evasion is out of scope.
+ */
+export function isInlineShellCommand(argv: string[]): boolean {
+  if (!Array.isArray(argv) || argv.length === 0) return false;
+  const parts = unwrapEnv(argv);
+  if (parts === null) return true; // unknown env option (e.g. -S): unauditable, always approve
+  if (parts.length === 0) return false;
   const binary = (parts[0].split("/").pop() || "").toLowerCase();
   const flags = parts.slice(1);
   // A short-option cluster (-cx, -we, -lc…) counts as eval when it contains
   // any of the given letters — combined forms must not slip past detection.
-  const clusterHas = (flag: string, letters: string): boolean =>
-    /^-[A-Za-z0-9]+$/.test(flag) && [...flag.slice(1)].some((letter) => letters.includes(letter));
-  if (SHELL_BINARIES.has(binary)) return flags.some((flag) => clusterHas(flag, "c"));
-  if (binary === "python" || binary === "python3") return flags.some((flag) => clusterHas(flag, "c"));
-  if (binary === "perl" || binary === "ruby") return flags.some((flag) => clusterHas(flag, "eE"));
-  if (binary === "php") return flags.some((flag) => clusterHas(flag, "rR"));
+  if (SHELL_BINARIES.has(binary)) {
+    if (flags.some((flag) => clusterHas(flag, "c"))) return true;
+    return isStdinCodeCommand(parts);
+  }
+  if (binary === "python" || binary === "python3") {
+    if (flags.some((flag) => clusterHas(flag, "c"))) return true;
+    return isStdinCodeCommand(parts);
+  }
+  if (binary === "perl" || binary === "ruby") {
+    if (flags.some((flag) => clusterHas(flag, "eE"))) return true;
+    return isStdinCodeCommand(parts);
+  }
+  if (binary === "php") {
+    if (flags.some((flag) => clusterHas(flag, "rR"))) return true;
+    return isStdinCodeCommand(parts);
+  }
   if (binary === "node" || binary === "bun" || binary === "deno") {
-    return flags.some((flag) =>
-      clusterHas(flag, "ep") ||
-      flag === "--eval" || flag.startsWith("--eval=") ||
-      flag === "--print" || flag.startsWith("--print=")
-    );
+    if (
+      flags.some((flag) =>
+        clusterHas(flag, "ep") ||
+        flag === "--eval" || flag.startsWith("--eval=") ||
+        flag === "--print" || flag.startsWith("--print=")
+      )
+    ) {
+      return true;
+    }
+    return isStdinCodeCommand(parts);
   }
   return false;
 }
@@ -201,6 +356,147 @@ export function parseItems(value: unknown): WireItemRequest[] {
   return parsed;
 }
 
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const GIT_COMMIT_HEX = /^[0-9a-f]{7,64}$/i;
+/** Text previews may contain tabs and newlines, but not NUL or other control chars. */
+const PREVIEW_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+
+function assertPlainObject(value: unknown, field: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new RequestError(`${field} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertAllowedKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>, field: string): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) throw new RequestError(`${field} contains unknown field: ${key}`);
+  }
+}
+
+function assertBoundedString(
+  value: unknown,
+  field: string,
+  max: number,
+  options: { allowWrap?: boolean; allowEmpty?: boolean } = {},
+): string {
+  if (typeof value !== "string") throw new RequestError(`${field} must be a string`);
+  if (!options.allowEmpty && value.trim().length === 0) throw new RequestError(`${field} must not be empty`);
+  if (value.length > max) throw new RequestError(`${field} too long`);
+  const badChars = options.allowWrap ? PREVIEW_CONTROL_CHARS : /[\u0000-\u001f\u007f]/;
+  if (badChars.test(value)) throw new RequestError(`${field} contains invalid control characters`);
+  return value;
+}
+
+function assertNonNegativeInt(value: unknown, field: string, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > max) {
+    throw new RequestError(`${field} invalid`);
+  }
+  return value;
+}
+
+const EXEC_CONTEXT_KEYS = new Set(["cwd", "script", "stdin_code", "caller", "git"]);
+const SCRIPT_KEYS = new Set(["path", "resolved_path", "sha256", "bytes", "preview", "truncated", "git_status"]);
+const STDIN_CODE_KEYS = new Set(["sha256", "bytes", "preview", "truncated"]);
+const CALLER_KEYS = new Set(["hermes_profile", "cotree_tree", "cotree_run_id", "orca_bot", "parent_process"]);
+const GIT_KEYS = new Set(["branch", "commit", "dirty", "repo_rel_cwd"]);
+
+export function parseExecContext(value: unknown): ExecContext | undefined {
+  if (value === undefined) return undefined;
+  const record = assertPlainObject(value, "exec_context");
+  assertAllowedKeys(record, EXEC_CONTEXT_KEYS, "exec_context");
+  const out: ExecContext = {};
+
+  if (record.cwd !== undefined) {
+    out.cwd = assertBoundedString(record.cwd, "exec_context.cwd", EXEC_CONTEXT_LIMITS.MAX_PATH_LENGTH);
+  }
+
+  if (record.script !== undefined) {
+    const s = assertPlainObject(record.script, "exec_context.script");
+    assertAllowedKeys(s, SCRIPT_KEYS, "exec_context.script");
+    const sha256 = assertBoundedString(s.sha256, "exec_context.script.sha256", 64);
+    if (!SHA256_HEX.test(sha256)) throw new RequestError("exec_context.script.sha256 invalid");
+    if (typeof s.truncated !== "boolean") throw new RequestError("exec_context.script.truncated must be boolean");
+    if (typeof s.git_status !== "string" || !(SCRIPT_GIT_STATUSES as readonly string[]).includes(s.git_status)) {
+      throw new RequestError("exec_context.script.git_status invalid");
+    }
+    const script: ExecScriptContext = {
+      path: assertBoundedString(s.path, "exec_context.script.path", EXEC_CONTEXT_LIMITS.MAX_PATH_LENGTH),
+      resolved_path: assertBoundedString(
+        s.resolved_path,
+        "exec_context.script.resolved_path",
+        EXEC_CONTEXT_LIMITS.MAX_PATH_LENGTH,
+      ),
+      sha256,
+      bytes: assertNonNegativeInt(s.bytes, "exec_context.script.bytes", EXEC_CONTEXT_LIMITS.MAX_SCRIPT_BYTES),
+      preview: assertBoundedString(s.preview, "exec_context.script.preview", EXEC_CONTEXT_LIMITS.MAX_PREVIEW_CHARS, {
+        allowWrap: true,
+        allowEmpty: true,
+      }),
+      truncated: s.truncated,
+      git_status: s.git_status as ScriptGitStatus,
+    };
+    out.script = script;
+  }
+
+  if (record.stdin_code !== undefined) {
+    const sc = assertPlainObject(record.stdin_code, "exec_context.stdin_code");
+    assertAllowedKeys(sc, STDIN_CODE_KEYS, "exec_context.stdin_code");
+    const sha256 = assertBoundedString(sc.sha256, "exec_context.stdin_code.sha256", 64);
+    if (!SHA256_HEX.test(sha256)) throw new RequestError("exec_context.stdin_code.sha256 invalid");
+    if (typeof sc.truncated !== "boolean") throw new RequestError("exec_context.stdin_code.truncated must be boolean");
+    const stdinCode: ExecStdinCodeContext = {
+      sha256,
+      bytes: assertNonNegativeInt(sc.bytes, "exec_context.stdin_code.bytes", EXEC_CONTEXT_LIMITS.MAX_STDIN_CODE_BYTES),
+      preview: assertBoundedString(
+        sc.preview,
+        "exec_context.stdin_code.preview",
+        EXEC_CONTEXT_LIMITS.MAX_PREVIEW_CHARS,
+        { allowWrap: true, allowEmpty: true },
+      ),
+      truncated: sc.truncated,
+    };
+    out.stdin_code = stdinCode;
+  }
+
+  if (record.caller !== undefined) {
+    const c = assertPlainObject(record.caller, "exec_context.caller");
+    assertAllowedKeys(c, CALLER_KEYS, "exec_context.caller");
+    const caller: ExecCallerContext = {};
+    for (const key of CALLER_KEYS) {
+      if (c[key] !== undefined) {
+        caller[key as keyof ExecCallerContext] = assertBoundedString(
+          c[key],
+          `exec_context.caller.${key}`,
+          EXEC_CONTEXT_LIMITS.MAX_CALLER_FIELD_LENGTH,
+        );
+      }
+    }
+    if (Object.keys(caller).length > 0) out.caller = caller;
+  }
+
+  if (record.git !== undefined) {
+    const g = assertPlainObject(record.git, "exec_context.git");
+    assertAllowedKeys(g, GIT_KEYS, "exec_context.git");
+    const commit = assertBoundedString(g.commit, "exec_context.git.commit", EXEC_CONTEXT_LIMITS.MAX_GIT_COMMIT_LENGTH);
+    if (!GIT_COMMIT_HEX.test(commit)) throw new RequestError("exec_context.git.commit invalid");
+    if (typeof g.dirty !== "boolean") throw new RequestError("exec_context.git.dirty must be boolean");
+    const git: ExecGitContext = {
+      branch: assertBoundedString(g.branch, "exec_context.git.branch", EXEC_CONTEXT_LIMITS.MAX_GIT_BRANCH_LENGTH),
+      commit,
+      dirty: g.dirty,
+      repo_rel_cwd: assertBoundedString(
+        g.repo_rel_cwd,
+        "exec_context.git.repo_rel_cwd",
+        EXEC_CONTEXT_LIMITS.MAX_PATH_LENGTH,
+      ),
+    };
+    out.git = git;
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export type ParsedRequest = {
   request_id: string;
   reason: string;
@@ -212,6 +508,7 @@ export type ParsedRequest = {
   items: WireItemRequest[];
   client_public_key_jwk: JsonWebKey;
   client_id?: string;
+  exec_context?: ExecContext;
 };
 
 export function parseRequestBody(value: unknown): ParsedRequest {
@@ -219,6 +516,7 @@ export function parseRequestBody(value: unknown): ParsedRequest {
   const body = value as Partial<RequestBody> & Record<string, unknown>;
   const requestId = String(body.request_id ?? "").toLowerCase();
   if (!UUID.test(requestId)) throw new RequestError("request_id must be a UUID");
+  const execContext = parseExecContext(body.exec_context);
   return {
     request_id: requestId,
     reason: assertReason(body.reason),
@@ -230,6 +528,7 @@ export function parseRequestBody(value: unknown): ParsedRequest {
     items: parseItems(body.items),
     client_public_key_jwk: parseClientPublicKeyJwk(body.client_public_key_jwk),
     client_id: body.client_id === undefined ? undefined : assertShortText(body.client_id, "client_id", 128, true),
+    ...(execContext ? { exec_context: execContext } : {}),
   };
 }
 
@@ -397,6 +696,7 @@ export class RequestBroker {
           client_name: client.name,
           expires_at: expiresAtMs === PERMANENT_COVERAGE_MS ? "永久" : new Date(expiresAtMs).toISOString(),
           grant_keys: hitKeys,
+          ...(request.exec_context ? { exec_context: request.exec_context } : {}),
         };
         // Persist the revoke-button mapping BEFORE the notification goes
         // out, so the button resolves even across a broker restart.
@@ -438,6 +738,7 @@ export class RequestBroker {
       agent: request.agent || undefined,
       client_name: client.name,
       expires_at: new Date(this.now() + timeoutMs).toISOString(),
+      ...(request.exec_context ? { exec_context: request.exec_context } : {}),
     };
     this.log(`request ${request.request_id}: awaiting approval (${client.name} @ ${request.repo}${inlineShell ? ", inline shell" : ""})`);
     const decision = await this.deps.approver.requestApproval(card, timeoutMs);
