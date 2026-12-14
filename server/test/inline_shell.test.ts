@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatCommandDisplay, isInlineShellCommand } from "../src/requests.ts";
+import { formatCommandDisplay, isInlineShellCommand, isStdinCodeCommand } from "../src/requests.ts";
 import { commandFingerprint } from "../src/grants.ts";
 
 describe("inline shell detection (ported table)", () => {
@@ -84,6 +84,57 @@ describe("inline shell detection (ported table)", () => {
     expect(isInlineShellCommand(["sh", "script.sh"])).toBe(false);
     expect(isInlineShellCommand(["git", "push"])).toBe(false);
     expect(isInlineShellCommand([])).toBe(false);
+  });
+
+  test("stdin-code interpreter invocations are detected as inline shell", () => {
+    const stdinInline: string[][] = [
+      ["python3", "-"],
+      ["python", "-u", "-"],
+      ["/usr/bin/python3", "-B", "-", "arg1"],
+      ["env", "A=1", "python3", "-"],
+      ["bash", "-s"],
+      ["bash", "-xs", "arg1"],
+      ["sh", "-s"],
+      ["sh", "-"],
+      ["sh"],
+      ["zsh", "-s"],
+      ["dash", "-s"],
+      ["ksh", "-s"],
+      ["fish", "-"],
+      ["node", "-"],
+      ["node", "--no-warnings", "-"],
+      ["bun", "-"],
+      ["bun", "run", "-"],
+      ["deno", "run", "-"],
+      ["perl", "-"],
+      ["perl", "-w", "-"],
+      ["ruby", "-"],
+      ["php", "-"],
+    ];
+    for (const argv of stdinInline) {
+      expect({ argv, stdin: isStdinCodeCommand(argv), inline: isInlineShellCommand(argv) })
+        .toEqual({ argv, stdin: true, inline: true });
+    }
+  });
+
+  test("trailing `-` arguments after a script path are not treated as stdin code", () => {
+    const negative: string[][] = [
+      ["python3", "foo.py", "--out", "-"],
+      ["python3", "-u", "script.py", "-"],
+      ["python3", "-m", "json.tool", "-"],
+      ["bash", "deploy.sh", "--output", "-"],
+      ["sh", "-e", "script.sh", "-s"],
+      ["node", "run.mjs", "--flag", "-"],
+      ["bun", "run.ts", "-"],
+      ["perl", "script.pl", "-"],
+      ["ruby", "script.rb", "-"],
+      ["php", "-f", "script.php", "-"],
+      ["cat", "-"],
+    ];
+    for (const argv of negative) {
+      expect({ argv, stdin: isStdinCodeCommand(argv), inline: isInlineShellCommand(argv) })
+        .toEqual({ argv, stdin: false, inline: false });
+    }
   });
 });
 

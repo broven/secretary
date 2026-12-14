@@ -6,11 +6,11 @@
 // Wire contract mirrors server/src/types.ts and server/src/envelope.ts — this
 // file must stay a single self-contained module (no imports from server/).
 
-import { lstat, mkdir, open, realpath, rename, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { createHash } from "node:crypto";
-import { basename, join, resolve as resolvePath } from "node:path";
+import { basename, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 import { hostname, userInfo } from "node:os";
 
 // Platform storage locations for the three config settings. Env vars always win.
@@ -79,6 +79,69 @@ const MIN_REASON_LENGTH = 10;
 const MAX_REASON_LENGTH = 2000;
 const MAX_ARGV_ENTRIES = 200;
 const MAX_ARGV_ENTRY_LENGTH = 4096;
+const EXEC_PREVIEW_MAX_CHARS = 4096;
+const EXEC_SCRIPT_MAX_BYTES = 1024 * 1024;
+const EXEC_STDIN_CODE_MAX_BYTES = 64 * 1024;
+const EXEC_PATH_MAX_LENGTH = 500;
+const EXEC_CALLER_FIELD_MAX = 200;
+const EXEC_GIT_BRANCH_MAX = 200;
+const EXEC_GIT_COMMIT_MAX = 64;
+
+export type ScriptGitStatus =
+  | "tracked_clean"
+  | "tracked_dirty"
+  | "untracked"
+  | "outside_repo"
+  | "unknown";
+
+export type ExecScriptContext = {
+  path: string;
+  resolved_path: string;
+  sha256: string;
+  bytes: number;
+  preview: string;
+  truncated: boolean;
+  git_status: ScriptGitStatus;
+};
+
+export type ExecStdinCodeContext = {
+  sha256: string;
+  bytes: number;
+  preview: string;
+  truncated: boolean;
+};
+
+export type ExecCallerContext = {
+  hermes_profile?: string;
+  cotree_tree?: string;
+  cotree_run_id?: string;
+  orca_bot?: string;
+  parent_process?: string;
+};
+
+export type ExecGitContext = {
+  branch: string;
+  commit: string;
+  dirty: boolean;
+  repo_rel_cwd: string;
+};
+
+export type ExecContext = {
+  cwd?: string;
+  script?: ExecScriptContext;
+  stdin_code?: ExecStdinCodeContext;
+  caller?: ExecCallerContext;
+  git?: ExecGitContext;
+};
+
+export type GitInfo = {
+  toplevel: string;
+  branch: string;
+  commit: string;
+  dirty: boolean;
+  /** Returns git status of a file inside `toplevel` (repo-relative path). */
+  fileStatus: (repoRelPath: string) => ScriptGitStatus;
+};
 
 // "username", "password", or a custom field name on the login item. Custom
 // names may not contain '=' or ',' (binding syntax) or control characters.
@@ -150,7 +213,19 @@ export type ClientDeps = {
   hostname: () => string;
   username: () => string;
   gitRemote: (cwd: string) => string | undefined;
-  spawn: (argv: string[], cwd: string, env: Record<string, string>) => Promise<number>;
+  gitInfo?: (cwd: string) => GitInfo | undefined;
+  parentProcess?: () => string | undefined;
+  stdinIsTTY?: () => boolean;
+  /** Read raw stdin bytes up to `maxBytes` (returns null or throws if exceeded). */
+  readStdinBytes?: (maxBytes: number) => Promise<Uint8Array>;
+  /** Read a local file as bytes for script inspection; optional seam for tests. */
+  readFileBytes?: (path: string) => Promise<Uint8Array>;
+  spawn: (
+    argv: string[],
+    cwd: string,
+    env: Record<string, string>,
+    stdinData?: Uint8Array,
+  ) => Promise<number>;
   stdout: (message: string) => void;
   stderr: (message: string) => void;
   /** Whole stdin as text. Field values arrive here and never through argv. */
@@ -1002,6 +1077,532 @@ async function brokerJson(
 }
 
 // ---------------------------------------------------------------------------
+// Execution Context (exec_context) collection: script inspection, TOCTOU-free
+// stdin buffering, caller identity inference, and git integrity context.
+
+const STDIN_SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+const SCRIPT_INTERPRETER_BINARIES = new Set([
+  "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh",
+  "python", "python3", "node", "bun", "deno", "perl", "ruby", "php",
+]);
+const SECRET_FILE_BASENAME = /^\.env(\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|id_rsa|id_ed25519|credentials\.json$/i;
+const CONTROL_CHARS_INLINE = /[\u0000-\u001f\u007f]/;
+const PREVIEW_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+
+function sanitizeShortField(value: string | undefined, maxLen: number): string | undefined {
+  if (!value) return undefined;
+  const cleaned = value.trim().replace(CONTROL_CHARS_INLINE, " ").trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, maxLen);
+}
+
+function unwrapEnvArgv(argv: string[]): string[] | null {
+  let parts = argv;
+  while (parts.length > 1 && (parts[0].split("/").pop() || "") === "env") {
+    let index = 1;
+    let optionsDone = false;
+    while (index < parts.length && !optionsDone) {
+      const part = parts[index];
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(part)) {
+        index++;
+      } else if (part === "--") {
+        index++;
+        optionsDone = true;
+      } else if (part === "-i" || part === "--ignore-environment" || part === "-0" || part === "--null") {
+        index++;
+      } else if (part === "-u" || part === "-C") {
+        index += 2;
+      } else if (part.startsWith("--unset=") || part.startsWith("--chdir=")) {
+        index++;
+      } else if (part.startsWith("-")) {
+        return null;
+      } else {
+        break;
+      }
+    }
+    if (index >= parts.length) return [];
+    parts = parts.slice(index);
+  }
+  return parts;
+}
+
+function optionClusterHas(flag: string, letters: string): boolean {
+  return /^-[A-Za-z0-9]+$/.test(flag) && [...flag.slice(1)].some((letter) => letters.includes(letter));
+}
+
+/**
+ * Mirrors server/src/requests.ts `isStdinCodeCommand`: returns true when the
+ * invocation executes code from stdin (`python3 -`, `bash -s`, `sh`, `node -`,
+ * etc.) so the CLI can buffer stdin BEFORE requesting approval and feed the
+ * exact approved bytes to the child process.
+ */
+export function isStdinCodeInvocation(argv: string[]): boolean {
+  if (!Array.isArray(argv) || argv.length === 0) return false;
+  const parts = unwrapEnvArgv(argv);
+  if (!parts || parts.length === 0) return false;
+  const binary = (parts[0].split("/").pop() || "").toLowerCase();
+  const args = parts.slice(1);
+
+  if (STDIN_SHELL_BINARIES.has(binary)) {
+    let i = 0;
+    while (i < args.length) {
+      const arg = args[i];
+      if (arg === "--") {
+        i++;
+        break;
+      }
+      if (arg === "-") return true;
+      if (optionClusterHas(arg, "s")) return true;
+      if (arg === "-o" || arg === "+o") {
+        i += 2;
+        continue;
+      }
+      if (arg === "-c" || optionClusterHas(arg, "c")) return false;
+      if (arg.startsWith("-") || arg.startsWith("+")) {
+        i++;
+        continue;
+      }
+      return false;
+    }
+    if (i < args.length) return args[i] === "-";
+    return true;
+  }
+
+  if (binary === "python" || binary === "python3") {
+    const valueFlags = new Set(["-W", "-X", "-m", "-c", "--check-hash-based-pycs"]);
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--") return args[i + 1] === "-";
+      if (arg === "-") return true;
+      if (arg === "-m" || arg === "-c" || optionClusterHas(arg, "cm")) return false;
+      if (valueFlags.has(arg)) {
+        i++;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      return false;
+    }
+    return false;
+  }
+
+  if (binary === "node" || binary === "bun" || binary === "deno") {
+    const valueFlags = new Set([
+      "-r", "--require", "--import", "--loader", "--conditions", "-C",
+      "--env-file", "--preload", "--config", "-c", "--eval", "-e", "--print", "-p",
+    ]);
+    let start = 0;
+    if ((binary === "bun" || binary === "deno") && args[0] === "run") start = 1;
+    for (let i = start; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--") return args[i + 1] === "-";
+      if (arg === "-") return true;
+      if (valueFlags.has(arg)) {
+        i++;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      return false;
+    }
+    return false;
+  }
+
+  if (binary === "perl" || binary === "ruby" || binary === "php") {
+    const valueFlags = binary === "perl"
+      ? new Set(["-I", "-M", "-m", "-e", "-E", "-x", "-C"])
+      : binary === "ruby"
+        ? new Set(["-I", "-r", "-C", "-E", "-e", "-K", "-F"])
+        : new Set(["-c", "-d", "-B", "-R", "-F", "-E", "-r", "-z"]);
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--") return args[i + 1] === "-";
+      if (arg === "-") return true;
+      if (binary === "php" && arg === "-f") return args[i + 1] === "-";
+      if (valueFlags.has(arg)) {
+        i++;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      return false;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+/**
+ * Extract the local script path from `command_argv`, unwrapping leading `env`
+ * wrappers. Handles both direct script paths (`./scripts/foo.py`, `/tmp/q.sh`)
+ * and interpreter + script path (`python3 foo.py`, `bash /tmp/a.sh`, `bun run a.ts`).
+ */
+export function extractScriptCandidate(argv: string[]): string | undefined {
+  const parts = unwrapEnvArgv(argv);
+  if (!parts || parts.length === 0) return undefined;
+  const cmd = parts[0];
+  const binary = (cmd.split("/").pop() || "").toLowerCase();
+
+  if (SCRIPT_INTERPRETER_BINARIES.has(binary)) {
+    const args = parts.slice(1);
+    if (STDIN_SHELL_BINARIES.has(binary) || binary === "csh" || binary === "tcsh") {
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === "--") return args[i + 1] && args[i + 1] !== "-" ? args[i + 1] : undefined;
+        if (arg === "-") return undefined;
+        if (arg === "-c" || optionClusterHas(arg, "cs")) return undefined;
+        if (arg === "-o" || arg === "+o") {
+          i++;
+          continue;
+        }
+        if (arg.startsWith("-") || arg.startsWith("+")) continue;
+        return arg;
+      }
+      return undefined;
+    }
+    if (binary === "python" || binary === "python3") {
+      const valueFlags = new Set(["-W", "-X", "-m", "-c", "--check-hash-based-pycs"]);
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === "--") return args[i + 1] && args[i + 1] !== "-" ? args[i + 1] : undefined;
+        if (arg === "-") return undefined;
+        if (arg === "-m" || arg === "-c" || optionClusterHas(arg, "cm")) return undefined;
+        if (valueFlags.has(arg)) {
+          i++;
+          continue;
+        }
+        if (arg.startsWith("-")) continue;
+        return arg;
+      }
+      return undefined;
+    }
+    if (binary === "node" || binary === "bun" || binary === "deno") {
+      const valueFlags = new Set([
+        "-r", "--require", "--import", "--loader", "--conditions", "-C",
+        "--env-file", "--preload", "--config", "-c", "--eval", "-e", "--print", "-p",
+      ]);
+      let start = 0;
+      if ((binary === "bun" || binary === "deno") && args[0] === "run") start = 1;
+      for (let i = start; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === "--") return args[i + 1] && args[i + 1] !== "-" ? args[i + 1] : undefined;
+        if (arg === "-") return undefined;
+        if (
+          arg === "-e" || arg === "-p" || optionClusterHas(arg, "ep") ||
+          arg === "--eval" || arg.startsWith("--eval=") ||
+          arg === "--print" || arg.startsWith("--print=")
+        ) {
+          return undefined;
+        }
+        if (valueFlags.has(arg)) {
+          i++;
+          continue;
+        }
+        if (arg.startsWith("-")) continue;
+        return arg;
+      }
+      return undefined;
+    }
+    if (binary === "perl" || binary === "ruby" || binary === "php") {
+      const valueFlags = binary === "perl"
+        ? new Set(["-I", "-M", "-m", "-e", "-E", "-x", "-C"])
+        : binary === "ruby"
+          ? new Set(["-I", "-r", "-C", "-E", "-e", "-K", "-F"])
+          : new Set(["-c", "-d", "-B", "-R", "-F", "-E", "-r", "-z"]);
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === "--") return args[i + 1] && args[i + 1] !== "-" ? args[i + 1] : undefined;
+        if (arg === "-") return undefined;
+        if (binary === "php" && arg === "-f") {
+          return args[i + 1] && args[i + 1] !== "-" ? args[i + 1] : undefined;
+        }
+        if (
+          (binary === "perl" || binary === "ruby") && optionClusterHas(arg, "eE")
+        ) return undefined;
+        if (binary === "php" && optionClusterHas(arg, "rR")) return undefined;
+        if (valueFlags.has(arg)) {
+          i++;
+          continue;
+        }
+        if (arg.startsWith("-")) continue;
+        return arg;
+      }
+      return undefined;
+    }
+  }
+
+  // Direct local script path (contains a slash, e.g. `./scripts/foo.py` or `/tmp/q.sh`).
+  if (cmd.includes("/")) return cmd;
+  return undefined;
+}
+
+function isLikelyBinary(bytes: Uint8Array): boolean {
+  const sampleLen = Math.min(bytes.byteLength, 8192);
+  for (let i = 0; i < sampleLen; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+function buildTextPreview(bytes: Uint8Array): { preview: string; truncated: boolean } {
+  const decoded = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  const sanitized = decoded.replace(PREVIEW_CONTROL_CHARS, " ");
+  if (sanitized.length <= EXEC_PREVIEW_MAX_CHARS) {
+    return { preview: sanitized, truncated: false };
+  }
+  return { preview: sanitized.slice(0, EXEC_PREVIEW_MAX_CHARS), truncated: true };
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function isPathInside(root: string, target: string): string | null {
+  const rel = relative(root, target);
+  if (rel === "") return ".";
+  if (rel.startsWith("..") || isAbsolute(rel)) return null;
+  return rel;
+}
+
+export async function inspectScriptFile(
+  argv: string[],
+  canonicalCwd: string,
+  gitInfo: GitInfo | undefined,
+  deps: Pick<ClientDeps, "realpath" | "stat" | "readFileBytes">,
+): Promise<ExecScriptContext | undefined> {
+  const candidate = extractScriptCandidate(argv);
+  if (!candidate) return undefined;
+  const fullPath = isAbsolute(candidate) ? candidate : resolvePath(canonicalCwd, candidate);
+  let resolved: string;
+  try {
+    resolved = await deps.realpath(fullPath);
+  } catch {
+    return undefined;
+  }
+  const base = basename(resolved);
+  if (SECRET_FILE_BASENAME.test(base)) return undefined;
+
+  let info;
+  try {
+    info = await deps.stat(resolved);
+  } catch {
+    return undefined;
+  }
+  if (!info.isFile()) return undefined;
+  if (info.size > EXEC_SCRIPT_MAX_BYTES) return undefined;
+
+  let bytes: Uint8Array;
+  try {
+    bytes = deps.readFileBytes ? await deps.readFileBytes(resolved) : new Uint8Array(await readFile(resolved));
+  } catch {
+    return undefined;
+  }
+  if (bytes.byteLength > EXEC_SCRIPT_MAX_BYTES) return undefined;
+  if (isLikelyBinary(bytes)) return undefined;
+
+  let gitStatus: ScriptGitStatus = "unknown";
+  if (gitInfo) {
+    const rel = isPathInside(gitInfo.toplevel, resolved);
+    if (rel === null) {
+      gitStatus = "outside_repo";
+    } else {
+      try {
+        gitStatus = gitInfo.fileStatus(rel);
+      } catch {
+        gitStatus = "unknown";
+      }
+    }
+  }
+
+  const { preview, truncated } = buildTextPreview(bytes);
+  const safePath = sanitizeShortField(candidate, EXEC_PATH_MAX_LENGTH);
+  const safeResolved = sanitizeShortField(resolved, EXEC_PATH_MAX_LENGTH);
+  if (!safePath || !safeResolved) return undefined;
+
+  return {
+    path: safePath,
+    resolved_path: safeResolved,
+    sha256: sha256Hex(bytes),
+    bytes: bytes.byteLength,
+    preview,
+    truncated,
+    git_status: gitStatus,
+  };
+}
+
+export function collectCallerContext(
+  env: Record<string, string | undefined>,
+  canonicalCwd: string,
+  parentProcess?: () => string | undefined,
+): { caller?: ExecCallerContext; agent: string } {
+  const caller: ExecCallerContext = {};
+
+  let hermesProfile = sanitizeShortField(env.HERMES_PROFILE, EXEC_CALLER_FIELD_MAX);
+  if (!hermesProfile && env.HERMES_HOME) {
+    const match = env.HERMES_HOME.match(/(?:^|\/)profiles\/([^/]+)\/?$/);
+    if (match) hermesProfile = sanitizeShortField(match[1], EXEC_CALLER_FIELD_MAX);
+  }
+  if (hermesProfile) caller.hermes_profile = hermesProfile;
+
+  const cotreeTree = sanitizeShortField(env.COTREE_TREE, EXEC_CALLER_FIELD_MAX);
+  if (cotreeTree) caller.cotree_tree = cotreeTree;
+
+  const cotreeRunId = sanitizeShortField(env.COTREE_RUN_ID, EXEC_CALLER_FIELD_MAX);
+  if (cotreeRunId) caller.cotree_run_id = cotreeRunId;
+
+  let orcaBot = sanitizeShortField(env.ORCA_BOT, EXEC_CALLER_FIELD_MAX);
+  if (!orcaBot) {
+    const orcaMatch = canonicalCwd.match(/(?:^|\/)orca-bots\/([^/]+)(?:\/|$)/);
+    if (orcaMatch) orcaBot = sanitizeShortField(orcaMatch[1], EXEC_CALLER_FIELD_MAX);
+  }
+  if (orcaBot) caller.orca_bot = orcaBot;
+
+  let parent: string | undefined;
+  try {
+    parent = sanitizeShortField(parentProcess?.(), EXEC_CALLER_FIELD_MAX);
+  } catch {
+    parent = undefined;
+  }
+  if (parent) caller.parent_process = parent;
+
+  // Derive a more informative top-level `agent` while preserving backward compatibility.
+  let agent = "code-agent";
+  if (caller.hermes_profile) {
+    agent = `hermes:${caller.hermes_profile}`;
+  } else if (caller.cotree_tree) {
+    agent = `cotree:${basename(caller.cotree_tree)}`;
+  } else if (caller.orca_bot) {
+    agent = `orca:${caller.orca_bot}`;
+  } else if (caller.parent_process) {
+    const lower = caller.parent_process.toLowerCase();
+    if (lower.includes("claude")) agent = "claude";
+    else if (lower.includes("codex")) agent = "codex";
+    else if (lower.includes("hermes")) agent = "hermes";
+    else if (lower.includes("cotree")) agent = "cotree";
+  }
+
+  return {
+    caller: Object.keys(caller).length > 0 ? caller : undefined,
+    agent: agent.slice(0, EXEC_CALLER_FIELD_MAX),
+  };
+}
+
+export function buildGitContext(gitInfo: GitInfo | undefined, canonicalCwd: string): ExecGitContext | undefined {
+  if (!gitInfo) return undefined;
+  const branch = sanitizeShortField(gitInfo.branch, EXEC_GIT_BRANCH_MAX);
+  const commit = sanitizeShortField(gitInfo.commit, EXEC_GIT_COMMIT_MAX);
+  if (!branch || !commit || !/^[0-9a-f]{7,64}$/i.test(commit)) return undefined;
+  const rel = isPathInside(gitInfo.toplevel, canonicalCwd) ?? ".";
+  const repoRelCwd = sanitizeShortField(rel, EXEC_PATH_MAX_LENGTH) ?? ".";
+  return {
+    branch,
+    commit,
+    dirty: Boolean(gitInfo.dirty),
+    repo_rel_cwd: repoRelCwd,
+  };
+}
+
+async function readStdinBytesLimited(maxBytes: number): Promise<Uint8Array> {
+  const reader = Bun.stdin.stream().getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`标准输入代码超过上限（${maxBytes} 字节），已拒绝执行`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+function collectDefaultGitInfo(cwd: string): GitInfo | undefined {
+  const runGit = (args: string[], targetCwd = cwd): string | undefined => {
+    const result = Bun.spawnSync(["/usr/bin/git", "-C", targetCwd, ...args], {
+      env: minimalSecurityEnv(),
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    return result.exitCode === 0 ? result.stdout.toString().trim() : undefined;
+  };
+  const toplevel = runGit(["rev-parse", "--show-toplevel"]);
+  if (!toplevel) return undefined;
+  const commit = runGit(["rev-parse", "HEAD"], toplevel);
+  if (!commit) return undefined;
+  const branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"], toplevel) || "HEAD";
+  const diffResult = Bun.spawnSync(["/usr/bin/git", "-C", toplevel, "diff", "--quiet", "HEAD"], {
+    env: minimalSecurityEnv(),
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const dirty = diffResult.exitCode !== 0;
+
+  return {
+    toplevel,
+    branch,
+    commit,
+    dirty,
+    fileStatus: (repoRelPath: string): ScriptGitStatus => {
+      const tracked = Bun.spawnSync(
+        ["/usr/bin/git", "-C", toplevel, "ls-files", "--error-unmatch", "--", repoRelPath],
+        { env: minimalSecurityEnv(), stdout: "ignore", stderr: "ignore" },
+      );
+      if (tracked.exitCode !== 0) return "untracked";
+      const statusRes = Bun.spawnSync(
+        ["/usr/bin/git", "-C", toplevel, "status", "--porcelain", "--", repoRelPath],
+        { env: minimalSecurityEnv(), stdout: "pipe", stderr: "ignore" },
+      );
+      if (statusRes.exitCode !== 0) return "unknown";
+      return statusRes.stdout.toString().trim().length === 0 ? "tracked_clean" : "tracked_dirty";
+    },
+  };
+}
+
+const KNOWN_CALLER_NAMES = ["hermes", "claude", "codex", "cotree", "orca"];
+const WRAPPER_PROCESS_NAMES = new Set(["sh", "bash", "zsh", "dash", "env", "secretary", "secretary-core"]);
+
+function detectDefaultParentProcess(): string | undefined {
+  try {
+    let pid = process.ppid;
+    let firstComm: string | undefined;
+    for (let depth = 0; depth < 6 && pid > 1; depth++) {
+      const res = Bun.spawnSync(["/bin/ps", "-o", "ppid=,comm=", "-p", String(pid)], {
+        env: minimalSecurityEnv(),
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      if (res.exitCode !== 0) break;
+      const line = res.stdout.toString().trim();
+      const match = line.match(/^(\d+)\s+(.+)$/);
+      if (!match) break;
+      const nextPpid = Number(match[1]);
+      const comm = basename(match[2].trim());
+      if (!firstComm && comm && !WRAPPER_PROCESS_NAMES.has(comm)) firstComm = comm;
+      const lower = comm.toLowerCase();
+      if (KNOWN_CALLER_NAMES.some((name) => lower.includes(name))) {
+        return comm;
+      }
+      if (!Number.isFinite(nextPpid) || nextPpid === pid) break;
+      pid = nextPpid;
+    }
+    return firstComm;
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------
 
 /** Collision-resistant identity for a local path (no remote, or a path remote). */
 function localRepoIdentity(path: string): string {
@@ -1246,6 +1847,7 @@ async function runWrite(
   const inlineNames = invocation.fields.filter((field) => field.source === "inline").map((field) => field.name);
   const values = inlineNames.length ? parseStdinValues(await deps.readStdin(), inlineNames) : undefined;
 
+  const { agent } = collectCallerContext(deps.env, canonicalCwd, deps.parentProcess);
   const body = {
     request_id: requestId,
     operation: invocation.operation,
@@ -1254,7 +1856,7 @@ async function runWrite(
     repo: normalizeRepoIdentity(deps.gitRemote(canonicalCwd), canonicalCwd),
     host: deps.hostname().slice(0, 200),
     user: deps.username().slice(0, 200),
-    agent: "code-agent",
+    agent,
     ...(invocation.description !== undefined ? { description: invocation.description } : {}),
     ...(invocation.howToGet !== undefined ? { how_to_get: invocation.howToGet } : {}),
     ...(invocation.rename !== undefined ? { rename: invocation.rename } : {}),
@@ -1379,19 +1981,64 @@ export async function main(args: string[], deps: ClientDeps = defaultDeps): Prom
     const clientKeys = await generateClientKeyExchange();
     const repo = normalizeRepoIdentity(deps.gitRemote(canonicalCwd), canonicalCwd);
     const allBindings = invocation.items.flatMap((item) => item.bindings);
+
+    // Collect execution context (caller, git, script snapshot, and TOCTOU-free stdin code).
+    const { caller, agent } = collectCallerContext(deps.env, canonicalCwd, deps.parentProcess);
+    let gitInfo: GitInfo | undefined;
+    try {
+      gitInfo = deps.gitInfo?.(canonicalCwd);
+    } catch {
+      gitInfo = undefined;
+    }
+    const gitContext = buildGitContext(gitInfo, canonicalCwd);
+
+    let bufferedStdin: Uint8Array | undefined;
+    let stdinCodeContext: ExecStdinCodeContext | undefined;
+    if (isStdinCodeInvocation(invocation.command)) {
+      const isTty = deps.stdinIsTTY ? deps.stdinIsTTY() : Boolean(process.stdin.isTTY);
+      if (!isTty) {
+        const readBytes = deps.readStdinBytes ?? readStdinBytesLimited;
+        const raw = await readBytes(EXEC_STDIN_CODE_MAX_BYTES);
+        if (raw.byteLength > EXEC_STDIN_CODE_MAX_BYTES) {
+          throw new Error(`标准输入代码超过上限（${EXEC_STDIN_CODE_MAX_BYTES} 字节），已拒绝执行`);
+        }
+        bufferedStdin = raw;
+        const { preview, truncated } = buildTextPreview(raw);
+        stdinCodeContext = {
+          sha256: sha256Hex(raw),
+          bytes: raw.byteLength,
+          preview,
+          truncated,
+        };
+      }
+    }
+
+    const scriptContext = stdinCodeContext
+      ? undefined
+      : await inspectScriptFile(invocation.command, canonicalCwd, gitInfo, deps);
+
+    const execContext: ExecContext = {};
+    const boundedCwd = sanitizeShortField(canonicalCwd, EXEC_PATH_MAX_LENGTH);
+    if (boundedCwd) execContext.cwd = boundedCwd;
+    if (scriptContext) execContext.script = scriptContext;
+    if (stdinCodeContext) execContext.stdin_code = stdinCodeContext;
+    if (caller) execContext.caller = caller;
+    if (gitContext) execContext.git = gitContext;
+
     const body = {
       request_id: requestId,
       reason: invocation.reason,
       repo,
       host: deps.hostname().slice(0, 200),
       user: deps.username().slice(0, 200),
-      agent: "code-agent",
+      agent,
       // 完整 argv 上审批卡片：审批人看得见到底要跑什么，服务端也据此识别内联 shell。
       // 密钥永远不在 argv 里——它只由本进程注入子进程环境。
       command_argv: invocation.command,
       items: invocation.items.map((item) => ({ name: item.itemName, bindings: item.bindings })),
       client_public_key_jwk: clientKeys.publicKeyJwk,
       ...(config.clientId ? { client_id: config.clientId } : {}),
+      ...(Object.keys(execContext).length > 0 ? { exec_context: execContext } : {}),
     };
 
     // 这一行在请求发出**之前**打印，而此时还不知道服务端会不会命中已有授权。
@@ -1472,6 +2119,7 @@ export async function main(args: string[], deps: ClientDeps = defaultDeps): Prom
       invocation.command,
       canonicalCwd,
       commandEnvironment(deps.env, approved.credentials, canonicalCwd),
+      bufferedStdin,
     );
   } catch (error) {
     deps.stderr(error instanceof Error ? error.message : String(error));
@@ -1625,7 +2273,18 @@ export const defaultDeps: ClientDeps = {
     });
     return result.exitCode === 0 ? result.stdout.toString().trim() : undefined;
   },
-  spawn: async (argv, cwd, env) => {
+  gitInfo: collectDefaultGitInfo,
+  parentProcess: detectDefaultParentProcess,
+  stdinIsTTY: () => Boolean(process.stdin.isTTY),
+  readStdinBytes: readStdinBytesLimited,
+  readFileBytes: async (path) => new Uint8Array(await readFile(path)),
+  spawn: async (argv, cwd, env, stdinData) => {
+    if (stdinData !== undefined) {
+      const child = Bun.spawn(argv, { cwd, env, stdin: "pipe", stdout: "inherit", stderr: "inherit" });
+      child.stdin.write(stdinData);
+      child.stdin.end();
+      return await child.exited;
+    }
     const child = Bun.spawn(argv, { cwd, env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
     return await child.exited;
   },

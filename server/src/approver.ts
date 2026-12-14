@@ -1,7 +1,7 @@
 // Approver: the channel interface through which the Owner receives Approvals
 // and revocations (see CONTEXT.md). One broker uses one Approver at a time.
 
-import type { ApprovalTtl, WireBinding } from "./types.ts";
+import type { ApprovalTtl, ExecContext, WireBinding } from "./types.ts";
 
 export type ApprovalCardItem = {
   name: string;
@@ -25,6 +25,8 @@ export type ApprovalCard = {
   client_name: string;
   /** When the pending approval times out, ISO timestamp (display only). */
   expires_at: string;
+  /** Optional execution context snapshot forwarded from the CLI. */
+  exec_context?: ExecContext;
 };
 
 export type ApprovalDecision =
@@ -50,6 +52,8 @@ export type SightingCard = {
   expires_at: string;
   /** Grant rows the revoke button deletes. */
   grant_keys: string[];
+  /** Optional execution context snapshot forwarded from the CLI. */
+  exec_context?: ExecContext;
 };
 
 /** One entry of the Owner's grant listing: one approval as it stands now. */

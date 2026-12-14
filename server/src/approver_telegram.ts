@@ -24,7 +24,7 @@ import type {
   WriteDecision,
   WriteNote,
 } from "./approver.ts";
-import type { ApprovalTtl, SecretGrantTtl } from "./types.ts";
+import type { ApprovalTtl, ExecContext, SecretGrantTtl } from "./types.ts";
 
 // ---------------------------------------------------------------------------
 // Rendering (ported from approval_telegram.ts)
@@ -133,6 +133,55 @@ function completeValueBlocks(label: string, value: unknown, monospace: boolean):
   });
 }
 
+const EXEC_PREVIEW_TELEGRAM_LIMIT = 400;
+
+/**
+ * Compact, display-safe summary of `exec_context` for Telegram approval and
+ * sighting cards. Bounded well below Telegram's per-message cap so it can
+ * never trigger the render-completely failure path on its own.
+ */
+function buildExecContextBlocks(ctx?: ExecContext): string[] {
+  if (!ctx) return [];
+  const blocks: string[] = [];
+  const metaLines: string[] = [];
+
+  if (ctx.caller) {
+    const parts = [
+      ctx.caller.hermes_profile ? `hermes=${ctx.caller.hermes_profile}` : "",
+      ctx.caller.cotree_tree ? `cotree=${ctx.caller.cotree_tree}` : "",
+      ctx.caller.cotree_run_id ? `run=${ctx.caller.cotree_run_id}` : "",
+      ctx.caller.orca_bot ? `orca=${ctx.caller.orca_bot}` : "",
+      ctx.caller.parent_process ? `parent=${ctx.caller.parent_process}` : "",
+    ].filter(Boolean);
+    if (parts.length > 0) {
+      metaLines.push(`<b>调用方</b>: <code>${escapeHtml(limit(parts.join(" · "), FIELD_VALUE_LIMIT))}</code>`);
+    }
+  }
+  if (ctx.git) {
+    const gitSummary = `${ctx.git.branch}@${ctx.git.commit.slice(0, 12)}${ctx.git.dirty ? " (dirty)" : " (clean)"}`;
+    metaLines.push(`<b>Git</b>: <code>${escapeHtml(limit(gitSummary, FIELD_VALUE_LIMIT))}</code>`);
+  }
+  if (ctx.script) {
+    const scriptMeta = `${ctx.script.path} · ${ctx.script.git_status} · ${ctx.script.bytes}B · sha256=${ctx.script.sha256.slice(0, 12)}`;
+    metaLines.push(`<b>脚本</b>: <code>${escapeHtml(limit(scriptMeta, FIELD_VALUE_LIMIT))}</code>`);
+  }
+  if (ctx.stdin_code) {
+    const stdinMeta = `${ctx.stdin_code.bytes}B · sha256=${ctx.stdin_code.sha256.slice(0, 12)}${ctx.stdin_code.truncated ? " (预览已截断)" : ""}`;
+    metaLines.push(`<b>标准输入代码</b>: <code>${escapeHtml(limit(stdinMeta, FIELD_VALUE_LIMIT))}</code>`);
+  }
+  if (metaLines.length > 0) {
+    blocks.push(metaLines.join("\n"));
+  }
+  if (ctx.stdin_code?.preview) {
+    const snippet = limit(ctx.stdin_code.preview, EXEC_PREVIEW_TELEGRAM_LIMIT);
+    blocks.push(`<b>标准输入预览</b>:\n<pre><code>${escapeHtml(snippet)}</code></pre>`);
+  } else if (ctx.script?.preview) {
+    const snippet = limit(ctx.script.preview, EXEC_PREVIEW_TELEGRAM_LIMIT);
+    blocks.push(`<b>脚本预览</b>:\n<pre><code>${escapeHtml(snippet)}</code></pre>`);
+  }
+  return blocks;
+}
+
 /**
  * Render the approval card COMPLETELY: every item, every field → env mapping,
  * and the full (pre-bounded) command display must appear — split across up to
@@ -158,6 +207,7 @@ export function buildApprovalMessages(card: ApprovalCard): string[] {
     // truncates at 900 chars + fingerprint); it is never truncated here.
     blocks.push(`<b>命令</b>:\n<pre><code class="language-bash">${escapeHtml(card.command)}</code></pre>`);
   }
+  blocks.push(...buildExecContextBlocks(card.exec_context));
   card.items.forEach((item, index) => {
     // Decision-critical: the mapping renders in full, never limited.
     const mapping = `字段映射：${item.bindings.map((binding) => `${binding.field} → ${binding.env}`).join("，")}`;
@@ -310,6 +360,7 @@ export function buildSightingMessages(card: SightingCard): string[] {
       blocks.push(`<b>${label}</b>:\n<pre><code class="language-bash">${chunk}</code></pre>`);
     });
   }
+  blocks.push(...buildExecContextBlocks(card.exec_context));
   card.items.forEach((item, index) => {
     const mapping = `字段映射：${item.bindings.map((binding) => `${binding.field} → ${binding.env}`).join("，")}`;
     blocks.push(
