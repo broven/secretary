@@ -19,9 +19,13 @@ import type { ClientRegistry } from "./clients.ts";
 import { EnvBroker, EnvError } from "./envs/broker.ts";
 import { GRANT_PAGE_PATH, type GrantPageHandler } from "./grant_page.ts";
 import { MAX_BODY_BYTES, readBodyLimited, readFormBodyLimited } from "./http_body.ts";
+import type { createMcpHandler } from "./mcp.ts";
 import { RequestBroker, RequestError } from "./requests.ts";
+import { PROXY_PATH_PREFIX, type SecretProxyBroker } from "./secret_proxy.ts";
 import type { Vault } from "./vault.ts";
 import { WriteBroker, WriteError } from "./writes.ts";
+
+export type McpHandler = ReturnType<typeof createMcpHandler>;
 
 export type HttpDeps = {
   clients: ClientRegistry;
@@ -29,6 +33,8 @@ export type HttpDeps = {
   writes: WriteBroker;
   vault: Vault;
   envs?: EnvBroker;
+  secretProxy?: SecretProxyBroker;
+  mcp?: McpHandler;
   hostname: string;
   port: number;
   /** Effective approval timeout, advertised to clients so their HTTP deadline
@@ -394,6 +400,19 @@ export function startHttpServer(deps: HttpDeps) {
         return handleEntry(url, request, deps.writes, log);
       }
 
+      // Origin-locked placeholder reverse proxy (/p/<lease_id>/...): authorized
+      // by the unguessable lease_id + placeholder capability rather than a
+      // client bearer token so unmodified local tools (curl/SDKs) can use it.
+      if (url.pathname.startsWith(PROXY_PATH_PREFIX)) {
+        if (!deps.secretProxy) return json(404, { error: "not found" });
+        const rest = url.pathname.slice(PROXY_PATH_PREFIX.length);
+        const slash = rest.indexOf("/");
+        const leaseId = slash < 0 ? rest : rest.slice(0, slash);
+        if (!leaseId) return json(404, { error: "lease not found or expired" });
+        srv.timeout(request, 0);
+        return deps.secretProxy.handleProxyRequest(leaseId, request, url);
+      }
+
       // The Repo Grants page uses its own fixed-token auth (ADR-0011), so it
       // is matched before the bearer gate exactly like the Entry Form.
       if (url.pathname === GRANT_PAGE_PATH || url.pathname === `${GRANT_PAGE_PATH}/`) {
@@ -411,6 +430,12 @@ export function startHttpServer(deps: HttpDeps) {
       const token = bearerToken(request);
       const client = token ? deps.clients.authenticate(token) : null;
       if (!client) return json(401, { error: "unauthorized" });
+
+      if (url.pathname === "/mcp") {
+        if (!deps.mcp) return json(404, { error: "MCP endpoint is not enabled" });
+        srv.timeout(request, 0);
+        return deps.mcp.handle(request, client);
+      }
 
       if (url.pathname === "/v1/catalog" && request.method === "GET") {
         try {
