@@ -17,7 +17,9 @@ import { EnvStore } from "./envs/store.ts";
 import { createGrantPage, GRANT_PAGE_PATH } from "./grant_page.ts";
 import { GrantStore, listGrantEntries } from "./grants.ts";
 import { startHttpServer } from "./http.ts";
+import { createMcpHandler } from "./mcp.ts";
 import { RequestBroker } from "./requests.ts";
+import { SecretProxyBroker } from "./secret_proxy.ts";
 import { WriteBroker } from "./writes.ts";
 import { BwVault } from "./vault.ts";
 
@@ -165,12 +167,34 @@ async function main(): Promise<void> {
     log("ephemeral envs: disabled (ENV_CONFIG_FILE unset)");
   }
 
+  const secretProxy = new SecretProxyBroker({
+    vault,
+    grants,
+    approver,
+    approvalTimeoutMs: config.approval_timeout_s * 1000,
+    proxyBaseUrl: config.public_base_url,
+    log,
+  });
+
+  const mcp = createMcpHandler({
+    vault,
+    writes,
+    secretProxy,
+    envs,
+    publicBaseUrl: config.public_base_url,
+    serverVersion: "0.11.0",
+    log,
+  });
+  log("MCP Streamable HTTP endpoint enabled at /mcp (and placeholder proxy at /p/<lease_id>)");
+
   startHttpServer({
     clients,
     broker,
     writes,
     vault,
     envs,
+    secretProxy,
+    mcp,
     hostname: config.listen_addr.hostname,
     port: config.listen_addr.port,
     approvalTimeoutMs: config.approval_timeout_s * 1000,
@@ -191,6 +215,11 @@ async function main(): Promise<void> {
       writes.entries.sweep();
     } catch (error) {
       log(`entry sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+      secretProxy.sweep();
+    } catch (error) {
+      log(`secret proxy lease sweep failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     if (envs) {
       void envs.sweep().catch((error) => {
