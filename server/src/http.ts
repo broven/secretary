@@ -16,6 +16,7 @@ import {
 } from "./entry.ts";
 import type { WebhookApprover } from "./approver_webhook.ts";
 import type { ClientRegistry } from "./clients.ts";
+import { EnvBroker, EnvError } from "./envs/broker.ts";
 import { GRANT_PAGE_PATH, type GrantPageHandler } from "./grant_page.ts";
 import { MAX_BODY_BYTES, readBodyLimited, readFormBodyLimited } from "./http_body.ts";
 import { RequestBroker, RequestError } from "./requests.ts";
@@ -27,6 +28,7 @@ export type HttpDeps = {
   broker: RequestBroker;
   writes: WriteBroker;
   vault: Vault;
+  envs?: EnvBroker;
   hostname: string;
   port: number;
   /** Effective approval timeout, advertised to clients so their HTTP deadline
@@ -40,6 +42,7 @@ export type HttpDeps = {
 };
 
 export const APPROVAL_TIMEOUT_HEADER = "X-Secretary-Approval-Timeout";
+export const ENV_ID_HEADER = "X-Secretary-Env-Id";
 
 /** Long-poll heartbeat: harmless leading whitespace before the JSON body keeps
  * intermediaries from killing an idle-looking connection during a 300 s approval. */
@@ -329,6 +332,48 @@ async function handleWebhookApprover(
     return json(200, { ok: true });
   }
 
+  if (url.pathname === "/v1/approver/envs" && request.method === "GET") {
+    try {
+      const envs = await approver.listEnvs();
+      return json(200, { envs });
+    } catch (error) {
+      log(`approver envs list failed: ${error instanceof Error ? error.message : String(error)}`);
+      return json(500, { error: "envs unavailable" });
+    }
+  }
+
+  const envDecide = url.pathname.match(/^\/v1\/approver\/envs\/([^/]+)\/decide$/);
+  if (envDecide && request.method === "POST") {
+    const body = await readJsonBody(request);
+    if ("error" in body) return json(body.status, { error: body.error }, body.close === true);
+    if (!body.value || typeof body.value !== "object" || Array.isArray(body.value)) {
+      return json(400, { error: "invalid JSON object" });
+    }
+    const payload = body.value as Record<string, unknown>;
+    const id = decodeURIComponent(envDecide[1]);
+    const outcome = approver.decideEnv(id, {
+      approved: payload.approved as boolean,
+      ttl: payload.ttl as never,
+      decided_by: payload.decided_by as string | undefined,
+    });
+    if (!outcome.ok) {
+      return json(outcome.code === "not_found" ? 404 : 400, { error: outcome.message });
+    }
+    return json(200, { ok: true });
+  }
+
+  const envClose = url.pathname.match(/^\/v1\/approver\/envs\/([^/]+)\/close$/);
+  if (envClose && request.method === "POST") {
+    const envId = decodeURIComponent(envClose[1]);
+    try {
+      const closed = await approver.closeEnv(envId);
+      return json(closed ? 200 : 404, closed ? { ok: true } : { error: "env not found or already closed" });
+    } catch (error) {
+      log(`approver env close failed: ${error instanceof Error ? error.message : String(error)}`);
+      return json(500, { error: "env close failed" });
+    }
+  }
+
   return json(404, { error: "not found" });
 }
 
@@ -426,6 +471,69 @@ export function startHttpServer(deps: HttpDeps) {
         return longPollResponse(pending, log, deps.approvalTimeoutMs
           ? { [APPROVAL_TIMEOUT_HEADER]: String(Math.ceil(deps.approvalTimeoutMs / 1000)) }
           : {});
+      }
+
+      if (url.pathname === "/v1/envs" || url.pathname.startsWith("/v1/envs/")) {
+        if (!deps.envs) {
+          return json(404, { error: "ephemeral environments are not enabled on this broker" });
+        }
+        try {
+          if (url.pathname === "/v1/envs/capabilities" && request.method === "GET") {
+            return json(200, { capabilities: deps.envs.listCapabilities() });
+          }
+          if (url.pathname === "/v1/envs" && request.method === "GET") {
+            return json(200, { envs: deps.envs.listForClient(client) });
+          }
+          if (url.pathname === "/v1/envs" && request.method === "POST") {
+            const body = await readJsonBody(request);
+            if ("error" in body) return json(body.status, { error: body.error }, body.close === true);
+            const { env_id, pending } = deps.envs.open(body.value, client);
+            srv.timeout(request, 0);
+            return longPollResponse(pending, log, {
+              [ENV_ID_HEADER]: env_id,
+              ...(deps.approvalTimeoutMs
+                ? { [APPROVAL_TIMEOUT_HEADER]: String(Math.ceil(deps.approvalTimeoutMs / 1000)) }
+                : {}),
+            });
+          }
+          const grantMatch = url.pathname.match(/^\/v1\/envs\/([^/]+)\/grant$/);
+          if (grantMatch && request.method === "POST") {
+            const body = await readJsonBody(request);
+            if ("error" in body) return json(body.status, { error: body.error }, body.close === true);
+            const envId = decodeURIComponent(grantMatch[1]);
+            const pending = deps.envs.grant(envId, body.value, client);
+            srv.timeout(request, 0);
+            return longPollResponse(pending, log, {
+              [ENV_ID_HEADER]: envId,
+              ...(deps.approvalTimeoutMs
+                ? { [APPROVAL_TIMEOUT_HEADER]: String(Math.ceil(deps.approvalTimeoutMs / 1000)) }
+                : {}),
+            });
+          }
+          const execMatch = url.pathname.match(/^\/v1\/envs\/([^/]+)\/exec$/);
+          if (execMatch && request.method === "POST") {
+            const body = await readJsonBody(request);
+            if ("error" in body) return json(body.status, { error: body.error }, body.close === true);
+            const envId = decodeURIComponent(execMatch[1]);
+            srv.timeout(request, 0);
+            const result = await deps.envs.exec(envId, body.value, client);
+            return json(200, result);
+          }
+          const envMatch = url.pathname.match(/^\/v1\/envs\/([^/]+)$/);
+          if (envMatch && request.method === "GET") {
+            const envId = decodeURIComponent(envMatch[1]);
+            return json(200, { env: deps.envs.getStatus(envId, client) });
+          }
+          if (envMatch && request.method === "DELETE") {
+            const envId = decodeURIComponent(envMatch[1]);
+            const env = await deps.envs.close(envId, "client_closed", client);
+            return json(200, { env });
+          }
+        } catch (error) {
+          if (error instanceof EnvError) return json(error.status, { error: error.message });
+          log(`env request failed: ${error instanceof Error ? error.message : String(error)}`);
+          return json(500, { error: "internal error" });
+        }
       }
 
       return json(404, { error: "not found" });

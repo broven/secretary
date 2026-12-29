@@ -17,6 +17,10 @@ import type {
   ApprovalCard,
   ApprovalDecision,
   Approver,
+  EnvApprovalCard,
+  EnvApprovalDecision,
+  EnvListEntry,
+  EnvStatusNote,
   GrantListEntry,
   SightingCard,
   WriteCard,
@@ -24,6 +28,7 @@ import type {
   WriteDecision,
   WriteNote,
 } from "./approver.ts";
+import { isEnvTtl, type EnvTtl } from "./envs/types.ts";
 import type { ApprovalTtl, ExecContext, SecretGrantTtl } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -633,6 +638,95 @@ type PendingWrite = {
   requestId: string;
 };
 
+type PendingEnvApproval = {
+  resolve: (decision: EnvApprovalDecision) => void;
+  timer: ReturnType<typeof setTimeout>;
+  requestId: string;
+};
+
+function buildEnvApprovalText(card: EnvApprovalCard): string {
+  const title = card.mode === "open"
+    ? "临时高权限环境申请（新建）"
+    : `临时高权限环境追加权限（${card.env_id}）`;
+  const capLines = card.capabilities
+    .map((c) => `• <code>${escapeHtml(c.name)}</code> [${escapeHtml(c.kind)}]${c.description ? ` — ${escapeHtml(limit(c.description, 80))}` : ""}`)
+    .join("\n");
+  const existing = card.existing_capabilities && card.existing_capabilities.length > 0
+    ? `\n<b>已有能力</b>: <code>${escapeHtml(card.existing_capabilities.join(", "))}</code>`
+    : "";
+  const lines = [
+    `🛡️ <b>${escapeHtml(title)}</b>`,
+    "",
+    `<b>环境</b>: <code>${escapeHtml(card.env_id)}</code>`,
+    `<b>来源</b>: <code>${escapeHtml(card.client_name)}</code> · <code>${escapeHtml(card.repo)}</code>`,
+    `<b>主机/用户</b>: <code>${escapeHtml(card.user)}@${escapeHtml(card.host)}</code>${card.agent ? ` · <code>${escapeHtml(card.agent)}</code>` : ""}`,
+    `<b>申请理由</b>: ${escapeHtml(limit(card.reason, 400))}`,
+    `<b>申请时长</b>: <code>${escapeHtml(card.requested_ttl)}</code>${existing}`,
+    "",
+    `<b>${card.mode === "open" ? "申请能力" : "本次新增能力"}</b>:`,
+    capLines,
+    "",
+    `<i>超时未批将自动拒绝（截止 ${escapeHtml(card.expires_at)}）。</i>`,
+  ];
+  return lines.join("\n").slice(0, TELEGRAM_MESSAGE_LIMIT);
+}
+
+function buildEnvApprovalKeyboard(callbackToken: string): TelegramInlineKeyboard {
+  return {
+    inline_keyboard: [
+      [
+        { text: "批准 15m", callback_data: `ea:${callbackToken}:15m` },
+        { text: "批准 30m", callback_data: `ea:${callbackToken}:30m` },
+      ],
+      [
+        { text: "批准 1h", callback_data: `ea:${callbackToken}:1h` },
+        { text: "批准 2h", callback_data: `ea:${callbackToken}:2h` },
+      ],
+      [{ text: "❌ 拒绝", callback_data: `ea:${callbackToken}:deny` }],
+    ],
+  };
+}
+
+function buildEnvNoteText(note: EnvStatusNote): string {
+  const caps = note.capabilities.length > 0
+    ? `<code>${escapeHtml(note.capabilities.join(", "))}</code>`
+    : "<i>无</i>";
+  const lines = [
+    `🧰 <b>${escapeHtml(note.headline)}</b>`,
+    `<b>环境</b>: <code>${escapeHtml(note.env_id)}</code>`,
+    `<b>来源</b>: <code>${escapeHtml(note.client_name)}</code> · <code>${escapeHtml(note.repo)}</code>`,
+    `<b>当前能力</b>: ${caps}`,
+    ...(note.expires_at ? [`<b>到期时间</b>: <code>${escapeHtml(note.expires_at)}</code>`] : []),
+  ];
+  return lines.join("\n");
+}
+
+function buildEnvsListView(entries: EnvListEntry[]): {
+  text: string;
+  reply_markup?: TelegramInlineKeyboard;
+} {
+  if (entries.length === 0) {
+    return { text: "当前没有存活的临时高权限环境。" };
+  }
+  const lines = [`🧰 <b>存活的临时高权限环境（${entries.length}）</b>`, ""];
+  const buttons: TelegramInlineKeyboard["inline_keyboard"] = [];
+  for (const entry of entries.slice(0, 10)) {
+    const caps = entry.capabilities.map((c) => c.name).join(", ") || "无";
+    lines.push(
+      `• <code>${escapeHtml(entry.env_id)}</code> [${escapeHtml(entry.status)}] · <code>${escapeHtml(entry.client_name)}</code>`,
+      `  能力: <code>${escapeHtml(caps)}</code>`,
+      `  到期: <code>${escapeHtml(entry.expires_at ?? "-")}</code>`,
+      `  理由: ${escapeHtml(limit(entry.reason, 120))}`,
+      "",
+    );
+    buttons.push([{ text: `🛑 立即销毁 ${entry.env_id}`, callback_data: `ek:${entry.env_id}` }]);
+  }
+  return {
+    text: lines.join("\n").slice(0, TELEGRAM_MESSAGE_LIMIT),
+    reply_markup: { inline_keyboard: buttons },
+  };
+}
+
 export type TelegramApproverConfig = {
   botToken: string;
   chatId: string;
@@ -666,6 +760,10 @@ export type TelegramApproverHooks = {
   listGrants?: () => Promise<GrantListEntry[]> | GrantListEntry[];
   /** Revoke what one approval currently holds: everything, or only its inline permission. */
   revokeApproval?: (approvalId: string, scope: "all" | "inline") => Promise<number> | number;
+  /** Live ephemeral environments for /envs. */
+  listEnvs?: () => Promise<EnvListEntry[]> | EnvListEntry[];
+  /** Destroy a live ephemeral environment from a Telegram button. */
+  closeEnv?: (envId: string) => Promise<boolean> | boolean;
 };
 
 export type TelegramApproverDeps = {
@@ -691,6 +789,8 @@ export class TelegramApprover implements Approver {
   private readonly pendingWrites = new Map<string, PendingWrite>();
   /** Caller request id -> pending write, used only to reject concurrent reuse. */
   private readonly pendingWriteRequestIds = new Map<string, PendingWrite>();
+  private readonly pendingEnvApprovals = new Map<string, PendingEnvApproval>();
+  private readonly pendingEnvRequestIds = new Map<string, PendingEnvApproval>();
   private abortController: AbortController | null = null;
   private offset = 0;
 
@@ -739,6 +839,12 @@ export class TelegramApprover implements Approver {
       this.pendingWrites.delete(token);
     }
     this.pendingWriteRequestIds.clear();
+    for (const [token, entry] of this.pendingEnvApprovals) {
+      clearTimeout(entry.timer);
+      entry.resolve({ approved: false, reason: "timeout" });
+      this.pendingEnvApprovals.delete(token);
+    }
+    this.pendingEnvRequestIds.clear();
   }
 
   async requestApproval(card: ApprovalCard, timeoutMs: number): Promise<ApprovalDecision> {
@@ -949,6 +1055,62 @@ export class TelegramApprover implements Approver {
     }
   }
 
+  async requestEnvApproval(card: EnvApprovalCard, timeoutMs: number): Promise<EnvApprovalDecision> {
+    if (this.pendingEnvRequestIds.has(card.id)) {
+      throw new Error("duplicate pending env approval request id");
+    }
+    const callbackToken = crypto.randomUUID().replaceAll("-", "").slice(0, 24);
+    let entry: PendingEnvApproval;
+    const decision = new Promise<EnvApprovalDecision>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingEnvApprovals.get(callbackToken) === entry) {
+          this.pendingEnvApprovals.delete(callbackToken);
+          this.pendingEnvRequestIds.delete(card.id);
+        }
+        resolve({ approved: false, reason: "timeout" });
+      }, timeoutMs);
+      entry = { resolve, timer, requestId: card.id };
+      this.pendingEnvApprovals.set(callbackToken, entry);
+      this.pendingEnvRequestIds.set(card.id, entry);
+    });
+    try {
+      await this.api("sendMessage", {
+        chat_id: this.chatId,
+        text: buildEnvApprovalText(card),
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: buildEnvApprovalKeyboard(callbackToken),
+      }, AbortSignal.timeout(Math.min(timeoutMs, 30_000)));
+    } catch (error) {
+      if (this.pendingEnvApprovals.get(callbackToken) === entry!) {
+        clearTimeout(entry!.timer);
+        this.pendingEnvApprovals.delete(callbackToken);
+        this.pendingEnvRequestIds.delete(card.id);
+        throw error;
+      }
+    }
+    return decision;
+  }
+
+  async notifyEnv(note: EnvStatusNote): Promise<void> {
+    try {
+      await this.sendInformational({
+        text: buildEnvNoteText(note),
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        ...(note.killable
+          ? {
+              reply_markup: {
+                inline_keyboard: [[{ text: "🛑 立即销毁", callback_data: `ek:${note.env_id}` }]],
+              },
+            }
+          : {}),
+      });
+    } catch (error) {
+      this.log(`telegram env notification failed: ${errorMessage(error)}`);
+    }
+  }
+
   // -- long poll ------------------------------------------------------------
 
   private async pollLoop(controller: AbortController): Promise<void> {
@@ -989,20 +1151,40 @@ export class TelegramApprover implements Approver {
       await this.handleRevokeCallback(data.slice(3), "inline", callbackId, fromId, callback);
     } else if (data.startsWith("gp:") || data.startsWith("ga:") || data.startsWith("gi:")) {
       await this.handleGrantsCallback(data, callbackId, fromId, callback);
+    } else if (data.startsWith("ea:")) {
+      await this.handleEnvApprovalCallback(data, callbackId, fromId, callback);
+    } else if (data.startsWith("ek:")) {
+      await this.handleEnvKillCallback(data.slice(3), callbackId, fromId, callback);
     }
     // Anything else (unknown callbacks) is ignored.
   }
 
   /**
-   * Plain messages: only `/grants` means anything, and only from the Owner in
-   * the configured chat — the bot may sit in other chats, and a listing of
-   * what is granted where is itself worth keeping to the Owner.
+   * Plain messages: `/grants` and `/envs`, only from the Owner in the
+   * configured chat.
    */
   private async handleMessage(message: TelegramMessage): Promise<void> {
     const text = typeof message.text === "string" ? message.text.trim() : "";
-    if (!/^\/grants(@[A-Za-z0-9_]+)?(\s|$)/.test(text)) return;
+    const isGrants = /^\/grants(@[A-Za-z0-9_]+)?(\s|$)/.test(text);
+    const isEnvs = /^\/envs(@[A-Za-z0-9_]+)?(\s|$)/.test(text);
+    if (!isGrants && !isEnvs) return;
     const fromId = typeof message.from?.id === "number" ? message.from.id : NaN;
     if (String(message.chat?.id ?? "") !== this.chatId || !this.allowedUserIds.includes(fromId)) return;
+    if (isEnvs) {
+      if (!this.hooks.listEnvs) return;
+      try {
+        const view = buildEnvsListView(await this.hooks.listEnvs());
+        await this.sendInformational({
+          text: view.text,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          ...(view.reply_markup ? { reply_markup: view.reply_markup } : {}),
+        });
+      } catch (error) {
+        this.log(`telegram /envs failed: ${errorMessage(error)}`);
+      }
+      return;
+    }
     if (!this.hooks.listGrants) return;
     try {
       const view = buildGrantsPage(await this.hooks.listGrants(), 0, this.grantPageUrl);
@@ -1132,6 +1314,70 @@ export class TelegramApprover implements Approver {
     // after the promise resolves and may still fail, so do not claim success.
     await this.answerCallback(callbackId, actionKey === "apply" ? "已批准，等待写入" : "已拒绝");
     await this.removeKeyboard(callback);
+  }
+
+  private async handleEnvApprovalCallback(
+    data: string,
+    callbackId: string,
+    fromId: number,
+    callback: TelegramCallbackQuery,
+  ): Promise<void> {
+    const parts = data.split(":");
+    if (parts.length !== 3) return;
+    const [, callbackToken, actionKey] = parts;
+    const entry = this.pendingEnvApprovals.get(callbackToken);
+    if (!entry) {
+      await this.answerCallback(callbackId, "已处理");
+      return;
+    }
+    if (!this.allowedUserIds.includes(fromId)) {
+      await this.answerCallback(callbackId, "无权审批");
+      return;
+    }
+    let decision: EnvApprovalDecision;
+    if (actionKey === "deny") {
+      decision = { approved: false, reason: "denied" };
+    } else if (isEnvTtl(actionKey)) {
+      decision = {
+        approved: true,
+        ttl: actionKey as EnvTtl,
+        decided_by: String(fromId),
+        decided_at: new Date(this.now()).toISOString(),
+      };
+    } else {
+      await this.answerCallback(callbackId, "未知操作");
+      return;
+    }
+    clearTimeout(entry.timer);
+    this.pendingEnvApprovals.delete(callbackToken);
+    this.pendingEnvRequestIds.delete(entry.requestId);
+    entry.resolve(decision);
+    await this.answerCallback(callbackId, decision.approved ? `已批准（${decision.ttl}）` : "已拒绝");
+    await this.removeKeyboard(callback);
+  }
+
+  private async handleEnvKillCallback(
+    envId: string,
+    callbackId: string,
+    fromId: number,
+    callback: TelegramCallbackQuery,
+  ): Promise<void> {
+    if (!this.allowedUserIds.includes(fromId)) {
+      await this.answerCallback(callbackId, "无权操作");
+      return;
+    }
+    if (!this.hooks.closeEnv) {
+      await this.answerCallback(callbackId, "未知操作");
+      return;
+    }
+    try {
+      const closed = await this.hooks.closeEnv(envId);
+      await this.answerCallback(callbackId, closed ? `已销毁 ${envId}` : "环境已结束");
+      await this.removeKeyboard(callback);
+    } catch (error) {
+      this.log(`telegram env kill failed: ${errorMessage(error)}`);
+      await this.answerCallback(callbackId, "销毁失败，请检查服务端日志");
+    }
   }
 
   private async handleRevokeCallback(

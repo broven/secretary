@@ -8,6 +8,9 @@ import type {
   ApprovalCard,
   ApprovalDecision,
   Approver,
+  EnvApprovalCard,
+  EnvApprovalDecision,
+  EnvStatusNote,
   SightingCard,
   WriteCard,
   WriteDecision,
@@ -46,6 +49,18 @@ export function createAutoApprover(opts: {
     },
     async notifySighting(card: SightingCard): Promise<void> {
       log(`dev auto-approver: sighting ${card.id} (${card.grant_keys.length} grant rows) — no notification sent`);
+    },
+    async requestEnvApproval(card: EnvApprovalCard): Promise<EnvApprovalDecision> {
+      log(`WARNING: dev auto-approver enabled — approving env ${card.mode} without human review: ${card.env_id}`);
+      return {
+        approved: true,
+        ttl: card.requested_ttl,
+        decided_by: "dev-auto-approver",
+        decided_at: new Date().toISOString(),
+      };
+    },
+    async notifyEnv(note: EnvStatusNote): Promise<void> {
+      log(`dev auto-approver: env note ${note.env_id} (${note.headline}) — no notification sent`);
     },
     start(): void {},
     stop(): void {},

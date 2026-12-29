@@ -247,6 +247,37 @@ write. Show it to the user once. Do not write it to a file, do not repeat it, do
 it in a commit message or an issue. Then **stop and wait** — the user will tell you when
 they have filled it in. Confirm with `approved-secret list "<item>"` before continuing.
 
+## Ephemeral Privileged Environments (`env`)
+
+When the broker has ephemeral environments enabled, you can request a short-lived
+isolated bastion environment for tasks that require temporary elevated capabilities
+(such as Kubernetes cluster access, SSH to infrastructure hosts, ephemeral Tailscale
+connectivity, or scoped application credentials) without holding those credentials in
+your own workspace:
+
+```bash
+# Discover available capability names
+approved-secret env caps
+
+# Open a short-lived environment with minimal initial capabilities
+approved-secret env open --caps k8s:readonly --ttl 30m \
+  --reason "Inspect cluster state before applying deployment change"
+
+# Run commands inside the approved environment
+approved-secret env exec env_abcdef012345 -- kubectl get pods -A
+
+# Hot-attach additional capabilities to the same environment without rebuilding it
+approved-secret env grant env_abcdef012345 --caps ssh:infra,net:tailscale --ttl 15m \
+  --reason "Apply merged manifest and verify service health on infra"
+
+# Close immediately when finished (otherwise auto-destroyed on idle or TTL expiry)
+approved-secret env close env_abcdef012345
+```
+
+If `env open` or `env grant` exits with code 75, the approval card is still live for the
+Owner; once approved, check readiness with `approved-secret env status <env_id>` and
+continue.
+
 ## Safety Rules
 
 - **Never put a secret value in argv**, a URL, a file, logs, chat, or source code. The

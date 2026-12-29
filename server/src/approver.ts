@@ -2,6 +2,7 @@
 // and revocations (see CONTEXT.md). One broker uses one Approver at a time.
 
 import type { ApprovalTtl, ExecContext, WireBinding } from "./types.ts";
+import type { EnvTtl } from "./envs/types.ts";
 
 export type ApprovalCardItem = {
   name: string;
@@ -71,7 +72,7 @@ export type GrantListEntry = {
   permanent?: boolean;
 };
 
-export interface Approver extends WriteApprover {
+export interface Approver extends WriteApprover, EnvApprover {
   /**
    * Deliver the card and wait for the Owner's decision. Must resolve
    * `{approved:false, reason:"timeout"}` after timeoutMs (fail closed) and
@@ -160,4 +161,60 @@ export interface WriteApprover {
   requestWriteApproval(card: WriteCard, timeoutMs: number): Promise<WriteDecision>;
   /** Best-effort: failures must be swallowed (log only). */
   notifyWrite(note: WriteNote): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// Ephemeral capability-mounted environments (optional feature)
+// ---------------------------------------------------------------------------
+
+export type EnvCardCap = {
+  name: string;
+  kind: string;
+  description?: string;
+};
+
+export type EnvApprovalCard = {
+  id: string;
+  env_id: string;
+  mode: "open" | "grant";
+  requested_ttl: EnvTtl;
+  capabilities: EnvCardCap[];
+  existing_capabilities?: string[];
+  reason: string;
+  repo: string;
+  host: string;
+  user: string;
+  agent?: string;
+  client_name: string;
+  expires_at: string;
+};
+
+export type EnvApprovalDecision =
+  | { approved: true; ttl: EnvTtl; decided_by?: string; decided_at: string }
+  | { approved: false; reason: "denied" | "timeout" };
+
+export type EnvStatusNote = {
+  env_id: string;
+  headline: string;
+  capabilities: string[];
+  expires_at?: string;
+  client_name: string;
+  repo: string;
+  /** When true, render an inline kill button on the silent status card. */
+  killable?: boolean;
+};
+
+export type EnvListEntry = {
+  env_id: string;
+  status: string;
+  client_name: string;
+  repo: string;
+  reason: string;
+  capabilities: Array<{ name: string; expires_at: string }>;
+  expires_at?: string;
+};
+
+export interface EnvApprover {
+  requestEnvApproval?(card: EnvApprovalCard, timeoutMs: number): Promise<EnvApprovalDecision>;
+  notifyEnv?(note: EnvStatusNote): Promise<void>;
 }
