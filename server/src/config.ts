@@ -51,6 +51,8 @@ export type BrokerConfig = {
   db_path: string;
   listen_addr: { hostname: string; port: number };
   dev_auto_approve: boolean;
+  /** Optional path to YAML/JSON config enabling ephemeral capability envs. */
+  env_config_file?: string;
 };
 
 // The total window a Request stays parked, across every card the Owner is sent
@@ -313,5 +315,6 @@ export function loadConfig(env: Env = process.env): BrokerConfig {
     db_path: (env.DB_PATH ?? "").trim() || "/data/secretary.sqlite",
     listen_addr: parseListenAddr(env.LISTEN_ADDR ?? ""),
     dev_auto_approve: devAutoApprove,
+    env_config_file: (env.ENV_CONFIG_FILE ?? "").trim() || undefined,
   };
 }

@@ -17,12 +17,17 @@ import type {
   ApprovalCard,
   ApprovalDecision,
   Approver,
+  EnvApprovalCard,
+  EnvApprovalDecision,
+  EnvListEntry,
+  EnvStatusNote,
   GrantListEntry,
   SightingCard,
   WriteCard,
   WriteDecision,
   WriteNote,
 } from "./approver.ts";
+import { isEnvTtl, type EnvTtl } from "./envs/types.ts";
 import { isSecretGrantTtl, type ApprovalTtl } from "./types.ts";
 
 export const WEBHOOK_SIGNATURE_HEADER = "X-Secretary-Signature";
@@ -33,13 +38,17 @@ export type WebhookEventType =
   | "approval.requested"
   | "write.requested"
   | "sighting.notified"
-  | "write.notified";
+  | "write.notified"
+  | "env.requested"
+  | "env.notified";
 
 export type WebhookEventPayload =
   | { event: "approval.requested"; timestamp: string; card: ApprovalCard }
   | { event: "write.requested"; timestamp: string; card: WriteCard }
   | { event: "sighting.notified"; timestamp: string; card: SightingCard }
-  | { event: "write.notified"; timestamp: string; note: WriteNote };
+  | { event: "write.notified"; timestamp: string; note: WriteNote }
+  | { event: "env.requested"; timestamp: string; card: EnvApprovalCard }
+  | { event: "env.notified"; timestamp: string; note: EnvStatusNote };
 
 export type WebhookApproverConfig = {
   webhookUrl: string;
@@ -61,6 +70,10 @@ export type WebhookApproverHooks = {
   listGrants?: () => Promise<GrantListEntry[]>;
   /** Revoke an approval (all or inline-only). */
   revokeApproval?: (approvalId: string, scope: "all" | "inline") => number | Promise<number>;
+  /** List live ephemeral environments. */
+  listEnvs?: () => EnvListEntry[] | Promise<EnvListEntry[]>;
+  /** Kill/close a live ephemeral environment. */
+  closeEnv?: (envId: string) => boolean | Promise<boolean>;
 };
 
 export type PendingApprovalView = {
@@ -79,7 +92,15 @@ export type PendingWriteView = {
   deadline_at: string;
 };
 
-export type PendingEntryView = PendingApprovalView | PendingWriteView;
+export type PendingEnvView = {
+  kind: "env";
+  id: string;
+  card: EnvApprovalCard;
+  created_at: string;
+  deadline_at: string;
+};
+
+export type PendingEntryView = PendingApprovalView | PendingWriteView | PendingEnvView;
 
 export type DecideApprovalInput = {
   approved: boolean;
@@ -89,6 +110,12 @@ export type DecideApprovalInput = {
 
 export type DecideWriteInput = {
   approved: boolean;
+  decided_by?: string;
+};
+
+export type DecideEnvInput = {
+  approved: boolean;
+  ttl?: EnvTtl;
   decided_by?: string;
 };
 
@@ -109,6 +136,14 @@ type PendingWrite = {
   createdAt: string;
   deadlineAt: string;
   resolve: (decision: WriteDecision) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+type PendingEnv = {
+  card: EnvApprovalCard;
+  createdAt: string;
+  deadlineAt: string;
+  resolve: (decision: EnvApprovalDecision) => void;
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -162,6 +197,7 @@ export class WebhookApprover implements Approver {
   private readonly log: (message: string) => void;
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly pendingWrites = new Map<string, PendingWrite>();
+  private readonly pendingEnvs = new Map<string, PendingEnv>();
   private stopped = false;
 
   constructor(
@@ -197,6 +233,11 @@ export class WebhookApprover implements Approver {
       this.pendingWrites.delete(id);
       entry.resolve({ approved: false, reason: "timeout" });
     }
+    for (const [id, entry] of this.pendingEnvs) {
+      clearTimeout(entry.timer);
+      this.pendingEnvs.delete(id);
+      entry.resolve({ approved: false, reason: "timeout" });
+    }
   }
 
   authenticateCallback(token: string | null): boolean {
@@ -218,6 +259,15 @@ export class WebhookApprover implements Approver {
     for (const [id, entry] of this.pendingWrites) {
       out.push({
         kind: "write",
+        id,
+        card: entry.card,
+        created_at: entry.createdAt,
+        deadline_at: entry.deadlineAt,
+      });
+    }
+    for (const [id, entry] of this.pendingEnvs) {
+      out.push({
+        kind: "env",
         id,
         card: entry.card,
         created_at: entry.createdAt,
@@ -319,6 +369,48 @@ export class WebhookApprover implements Approver {
     return await hook(sightingId);
   }
 
+  decideEnv(id: string, input: DecideEnvInput): DecideOutcome {
+    const entry = this.pendingEnvs.get(id);
+    if (!entry) {
+      return { ok: false, code: "not_found", message: "pending env approval not found or already decided" };
+    }
+    if (typeof input.approved !== "boolean") {
+      return { ok: false, code: "invalid", message: "approved must be a boolean" };
+    }
+    let decision: EnvApprovalDecision;
+    if (!input.approved) {
+      decision = { approved: false, reason: "denied" };
+    } else {
+      if (input.ttl !== undefined && !isEnvTtl(input.ttl)) {
+        return { ok: false, code: "invalid", message: "invalid env ttl" };
+      }
+      const decidedBy = sanitizeDecidedBy(input.decided_by);
+      if (input.decided_by !== undefined && decidedBy === undefined) {
+        return { ok: false, code: "invalid", message: "decided_by invalid" };
+      }
+      decision = {
+        approved: true,
+        ttl: input.ttl ?? entry.card.requested_ttl,
+        decided_by: decidedBy,
+        decided_at: new Date(this.now()).toISOString(),
+      };
+    }
+    clearTimeout(entry.timer);
+    this.pendingEnvs.delete(id);
+    entry.resolve(decision);
+    return { ok: true };
+  }
+
+  async listEnvs(): Promise<EnvListEntry[]> {
+    if (!this.hooks.listEnvs) return [];
+    return await this.hooks.listEnvs();
+  }
+
+  async closeEnv(envId: string): Promise<boolean> {
+    if (!this.hooks.closeEnv) return false;
+    return await this.hooks.closeEnv(envId);
+  }
+
   async requestApproval(card: ApprovalCard, timeoutMs: number): Promise<ApprovalDecision> {
     if (this.stopped) return { approved: false, reason: "timeout" };
     const createdAtMs = this.now();
@@ -416,6 +508,56 @@ export class WebhookApprover implements Approver {
       });
     } catch (error) {
       this.log(`webhook write note ${note.id} failed (ignored): ${errorMessage(error)}`);
+    }
+  }
+
+  async requestEnvApproval(card: EnvApprovalCard, timeoutMs: number): Promise<EnvApprovalDecision> {
+    if (this.stopped) return { approved: false, reason: "timeout" };
+    const createdAtMs = this.now();
+    const createdAt = new Date(createdAtMs).toISOString();
+    const deadlineAt = new Date(createdAtMs + timeoutMs).toISOString();
+
+    return await new Promise<EnvApprovalDecision>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingEnvs.delete(card.id)) return;
+        this.log(`webhook env approval ${card.id}: timed out`);
+        resolve({ approved: false, reason: "timeout" });
+      }, timeoutMs);
+
+      this.pendingEnvs.set(card.id, {
+        card,
+        createdAt,
+        deadlineAt,
+        resolve,
+        timer,
+      });
+
+      void this.deliverWithRetry({
+        event: "env.requested",
+        timestamp: createdAt,
+        card,
+      }).then((delivered) => {
+        if (delivered) return;
+        const stillPending = this.pendingEnvs.get(card.id);
+        if (!stillPending) return;
+        clearTimeout(stillPending.timer);
+        this.pendingEnvs.delete(card.id);
+        this.log(`webhook env approval ${card.id}: delivery failed after retries — failing closed`);
+        resolve({ approved: false, reason: "timeout" });
+      });
+    });
+  }
+
+  async notifyEnv(note: EnvStatusNote): Promise<void> {
+    if (this.stopped) return;
+    try {
+      await this.deliverOnce({
+        event: "env.notified",
+        timestamp: new Date(this.now()).toISOString(),
+        note,
+      });
+    } catch (error) {
+      this.log(`webhook env note ${note.env_id} failed (ignored): ${errorMessage(error)}`);
     }
   }
 

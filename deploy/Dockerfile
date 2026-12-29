@@ -28,6 +28,11 @@ RUN case "${TARGETARCH}" in \
 # --- Stage 2: runtime --------------------------------------------------------
 FROM oven/bun:1.3-slim
 
+# openssh-client provides ssh-keygen for optional ephemeral-env SSH CA signing.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY --from=bw /usr/local/bin/bw /usr/local/bin/bw
 
 WORKDIR /app

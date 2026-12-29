@@ -9,6 +9,11 @@ import { TelegramApprover } from "./approver_telegram.ts";
 import { WebhookApprover } from "./approver_webhook.ts";
 import { ClientRegistry } from "./clients.ts";
 import { loadConfig } from "./config.ts";
+import { EnvBroker } from "./envs/broker.ts";
+import { loadEnvConfigFile } from "./envs/config.ts";
+import { DefaultCapabilityIssuer } from "./envs/issuers.ts";
+import { HttpK8sRuntime } from "./envs/k8s.ts";
+import { EnvStore } from "./envs/store.ts";
 import { createGrantPage, GRANT_PAGE_PATH } from "./grant_page.ts";
 import { GrantStore, listGrantEntries } from "./grants.ts";
 import { startHttpServer } from "./http.ts";
@@ -50,12 +55,21 @@ async function main(): Promise<void> {
 
   let approver: Approver;
   let webhookApprover: WebhookApprover | undefined;
+  let envs: EnvBroker | undefined;
   const approverHooks = {
     onRevoke: (sightingId: string) => grants.revokeByHandle(sightingId),
     onRevokeInline: (sightingId: string) => grants.revokeInlineByHandle(sightingId),
     listGrants: () => listGrantEntries(grants, () => vault.itemNames(), log),
     revokeApproval: (approvalId: string, scope: "all" | "inline") =>
       scope === "inline" ? grants.revokeApprovalInline(approvalId) : grants.revokeApproval(approvalId),
+    listEnvs: () => (envs ? envs.listLiveForOwner() : []),
+    closeEnv: async (envId: string) => {
+      if (!envs) return false;
+      const before = envs.listLiveForOwner().some((e) => e.env_id === envId);
+      if (!before) return false;
+      await envs.close(envId, "owner_killed");
+      return true;
+    },
   };
 
   if (config.dev_auto_approve) {
@@ -129,11 +143,34 @@ async function main(): Promise<void> {
   );
   if (config.public_base_url) log(`public base URL: ${config.public_base_url}`);
 
+  if (config.env_config_file) {
+    const envConfig = loadEnvConfigFile(config.env_config_file);
+    const envStore = new EnvStore(db);
+    const k8s = new HttpK8sRuntime(envConfig.k8s);
+    const issuer = new DefaultCapabilityIssuer({ config: envConfig, k8s, vault });
+    envs = new EnvBroker({
+      config: envConfig,
+      store: envStore,
+      k8s,
+      issuer,
+      approver,
+      approvalTimeoutMs: config.approval_timeout_s * 1000,
+      log,
+    });
+    log(
+      `ephemeral envs: enabled (${Object.keys(envConfig.capabilities).length} capabilities, ` +
+        `namespace=${envConfig.k8s.namespace})`,
+    );
+  } else {
+    log("ephemeral envs: disabled (ENV_CONFIG_FILE unset)");
+  }
+
   startHttpServer({
     clients,
     broker,
     writes,
     vault,
+    envs,
     hostname: config.listen_addr.hostname,
     port: config.listen_addr.port,
     approvalTimeoutMs: config.approval_timeout_s * 1000,
@@ -155,7 +192,12 @@ async function main(): Promise<void> {
     } catch (error) {
       log(`entry sweep failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-  }, 60 * 1000);
+    if (envs) {
+      void envs.sweep().catch((error) => {
+        log(`env sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+  }, 30 * 1000);
 }
 
 main().catch((error) => {

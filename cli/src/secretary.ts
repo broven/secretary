@@ -73,6 +73,15 @@ const ASK_OWNER_USAGE =
 const UPDATE_USAGE =
   '用法：secretary update --item ITEM (--field NAME=@stdin [...] | --rename NEW | --description "用途") --reason "理由"';
 const REMOVE_USAGE = '用法：secretary remove --item ITEM [--field NAME] --reason "理由"';
+const ENV_USAGE =
+  '用法：secretary env caps|list|open|grant|exec|status|close ...' +
+  '\n  secretary env caps [--json]' +
+  '\n  secretary env list [--json]' +
+  '\n  secretary env open --caps CAP1,CAP2 [--ttl 15m|30m|1h|2h] --reason "理由" [--json]' +
+  '\n  secretary env grant <env_id> --caps CAP3[,CAP4] [--ttl 15m|30m|1h|2h] --reason "理由" [--json]' +
+  '\n  secretary env exec <env_id> [--cwd DIR] [--timeout SEC] -- command...' +
+  '\n  secretary env status <env_id> [--json]' +
+  '\n  secretary env close <env_id> [--json]';
 const MAX_WRITE_FIELDS = 20;
 /** 理由必传；服务端也会硬拒空/过短，这里先拦一道是为了给调用方一个明确的报错。 */
 const MIN_REASON_LENGTH = 10;
@@ -241,6 +250,15 @@ export type ExecItem = { itemName: string; bindings: Binding[] };
 export type WriteOperation = "create" | "update" | "remove";
 export type WriteFieldSpec = { name: CatalogField; source: "inline" | "owner" };
 
+export type EnvInvocation =
+  | { envAction: "caps"; json: boolean }
+  | { envAction: "list"; json: boolean }
+  | { envAction: "open"; capabilities: string[]; ttl?: string; reason: string; json: boolean }
+  | { envAction: "grant"; envId: string; capabilities: string[]; ttl?: string; reason: string; json: boolean }
+  | { envAction: "exec"; envId: string; remoteCwd?: string; timeoutS?: number; command: string[] }
+  | { envAction: "status"; envId: string; json: boolean }
+  | { envAction: "close"; envId: string; json: boolean };
+
 export type ParsedInvocation =
   | { action: "version" }
   | { action: "list"; cwd: string; query: string; json: boolean }
@@ -257,7 +275,8 @@ export type ParsedInvocation =
     removeField?: string;
   }
   | { action: "exec"; cwd: string; items: ExecItem[]; command: string[]; reason: string }
-  | { action: "auth"; cwd: string; authAction: AuthAction; value?: string };
+  | { action: "auth"; cwd: string; authAction: AuthAction; value?: string }
+  | ({ action: "env"; cwd: string } & EnvInvocation);
 
 function isReservedEnv(name: string): boolean {
   return RESERVED_ENV.has(name) || RESERVED_PREFIXES.some((prefix) => name.startsWith(prefix));
@@ -489,6 +508,94 @@ export function parseWriteInvocation(
 const AUTH_ACTIONS_NO_VALUE: AuthAction[] = ["import", "status", "delete"];
 const AUTH_ACTIONS_WITH_VALUE: AuthAction[] = ["set-url", "set-client-id"];
 
+function parseEnvCapsList(raw: string): string[] {
+  const caps = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (caps.length === 0) throw new Error("--caps 不能为空");
+  return [...new Set(caps)];
+}
+
+function parseEnvInvocation(cwd: string, rest: string[]): ParsedInvocation {
+  const sub = rest[0];
+  const args = rest.slice(1);
+  if (sub === "caps" || sub === "list") {
+    const unknown = args.filter((a) => a !== "--json");
+    if (unknown.length > 0) throw new Error(ENV_USAGE);
+    return { action: "env", cwd, envAction: sub, json: args.includes("--json") };
+  }
+  if (sub === "status" || sub === "close") {
+    const json = args.includes("--json");
+    const pos = args.filter((a) => a !== "--json");
+    if (pos.length !== 1 || !pos[0] || pos[0].startsWith("-")) throw new Error(ENV_USAGE);
+    return { action: "env", cwd, envAction: sub, envId: pos[0], json };
+  }
+  if (sub === "open" || sub === "grant") {
+    let idx = 0;
+    let envId: string | undefined;
+    if (sub === "grant") {
+      envId = args[0];
+      if (!envId || envId.startsWith("-")) throw new Error(ENV_USAGE);
+      idx = 1;
+    }
+    const caps: string[] = [];
+    let ttl: string | undefined;
+    let reason: string | undefined;
+    let json = false;
+    for (; idx < args.length; idx++) {
+      const token = args[idx];
+      if (token === "--caps" || token === "--cap") {
+        const val = args[++idx];
+        if (!val) throw new Error("--caps 需要参数");
+        caps.push(...parseEnvCapsList(val));
+      } else if (token === "--ttl") {
+        ttl = args[++idx];
+        if (!ttl) throw new Error("--ttl 需要参数（15m/30m/1h/2h）");
+      } else if (token === "--reason") {
+        reason = args[++idx];
+        if (!reason) throw new Error("--reason 不能为空");
+      } else if (token === "--json") {
+        json = true;
+      } else {
+        throw new Error(`未知参数：${token}\n${ENV_USAGE}`);
+      }
+    }
+    const dedupCaps = [...new Set(caps)];
+    if (dedupCaps.length === 0) throw new Error("必须至少指定一项 --caps");
+    if (!reason || reason.trim().length < 4) throw new Error("--reason 至少需要 4 个字符");
+    if (sub === "open") {
+      return { action: "env", cwd, envAction: "open", capabilities: dedupCaps, ttl, reason: reason.trim(), json };
+    }
+    return { action: "env", cwd, envAction: "grant", envId: envId!, capabilities: dedupCaps, ttl, reason: reason.trim(), json };
+  }
+  if (sub === "exec") {
+    const envId = args[0];
+    if (!envId || envId.startsWith("-")) throw new Error(ENV_USAGE);
+    const sep = args.indexOf("--", 1);
+    if (sep < 0 || sep === args.length - 1) throw new Error(ENV_USAGE);
+    const flagTokens = args.slice(1, sep);
+    const command = args.slice(sep + 1);
+    let remoteCwd: string | undefined;
+    let timeoutS: number | undefined;
+    for (let i = 0; i < flagTokens.length; i++) {
+      const token = flagTokens[i];
+      if (token === "--cwd") {
+        remoteCwd = flagTokens[++i];
+        if (!remoteCwd) throw new Error("--cwd 需要路径参数");
+      } else if (token === "--timeout") {
+        const raw = flagTokens[++i];
+        const parsed = Number(raw);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 600) {
+          throw new Error("--timeout 必须是 1~600 之间的整数秒");
+        }
+        timeoutS = parsed;
+      } else {
+        throw new Error(`未知参数：${token}\n${ENV_USAGE}`);
+      }
+    }
+    return { action: "env", cwd, envAction: "exec", envId, remoteCwd, timeoutS, command };
+  }
+  throw new Error(ENV_USAGE);
+}
+
 export function parseInvocation(args: string[]): ParsedInvocation {
   // Answered before the --cwd contract so `approved-secret --version` works
   // no matter how the entrypoint was reached.
@@ -519,6 +626,9 @@ export function parseInvocation(args: string[]): ParsedInvocation {
     return parseWriteInvocation(action, cwd, rest);
   }
   if (action === "ask-owner") return parseWriteInvocation("create", cwd, rest, true);
+  if (action === "env") {
+    return parseEnvInvocation(cwd, rest);
+  }
   if (action === "exec") {
     const separator = rest.indexOf("--");
     if (separator < 0 || separator === rest.length - 1) throw new Error(EXEC_USAGE);
@@ -528,7 +638,7 @@ export function parseInvocation(args: string[]): ParsedInvocation {
     if (command.some((part) => part.length > MAX_ARGV_ENTRY_LENGTH)) throw new Error("命令参数过长");
     return { action, cwd, items: parseItemGroups(tokens), command, reason };
   }
-  throw new Error("用法：secretary list|exec|create|ask-owner|update|remove|auth ...（--version 查看版本）");
+  throw new Error("用法：secretary list|exec|env|create|ask-owner|update|remove|auth ...（--version 查看版本）");
 }
 
 function parseJson(text: string, context: string): unknown {
@@ -1938,6 +2048,195 @@ async function runWrite(
   return 1;
 }
 
+function formatEnvView(env: Record<string, unknown>): string {
+  const caps = Array.isArray(env.capabilities)
+    ? (env.capabilities as Array<{ name: string; status: string; expires_at?: string }>)
+        .map((c) => `${c.name}(${c.status}${c.expires_at ? `, 到期 ${c.expires_at}` : ""})`)
+        .join(", ")
+    : "";
+  const lines = [
+    `env_id: ${String(env.env_id ?? "")}`,
+    `status: ${String(env.status ?? "")}`,
+    `pod: ${String(env.pod_name ?? "")}`,
+    ...(env.expires_at ? [`expires_at: ${String(env.expires_at)}`] : []),
+    `capabilities: ${caps || "无"}`,
+    ...(env.close_reason ? [`close_reason: ${String(env.close_reason)}`] : []),
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+async function runEnv(
+  invocation: Extract<ParsedInvocation, { action: "env" }>,
+  config: BrokerConfig,
+  canonicalCwd: string,
+  deps: ClientDeps,
+): Promise<number> {
+  if (invocation.envAction === "caps") {
+    const res = (await brokerJson(deps, config.token, new URL(`${config.url}/v1/envs/capabilities`), {
+      method: "GET",
+      timeoutMs: CATALOG_TIMEOUT_MS,
+    })) as { capabilities?: Array<{ name: string; kind: string; description?: string; max_ttl_s?: number }> };
+    const caps = res.capabilities ?? [];
+    if (invocation.json) {
+      deps.stdout(`${JSON.stringify(caps, null, 2)}\n`);
+      return 0;
+    }
+    if (caps.length === 0) {
+      deps.stdout("服务端未配置任何环境能力。\n");
+      return 0;
+    }
+    for (const c of caps) {
+      deps.stdout(`${c.name}\t[${c.kind}]${c.description ? `\t${c.description}` : ""}\n`);
+    }
+    return 0;
+  }
+
+  if (invocation.envAction === "list") {
+    const res = (await brokerJson(deps, config.token, new URL(`${config.url}/v1/envs`), {
+      method: "GET",
+      timeoutMs: CATALOG_TIMEOUT_MS,
+    })) as { envs?: Array<Record<string, unknown>> };
+    const envs = res.envs ?? [];
+    if (invocation.json) {
+      deps.stdout(`${JSON.stringify(envs, null, 2)}\n`);
+      return 0;
+    }
+    if (envs.length === 0) {
+      deps.stdout("暂无临时环境记录。\n");
+      return 0;
+    }
+    for (const e of envs) {
+      const active = Array.isArray(e.capabilities)
+        ? (e.capabilities as Array<{ name: string; status: string }>)
+            .filter((c) => c.status === "active")
+            .map((c) => c.name)
+            .join(",")
+        : "";
+      deps.stdout(`${String(e.env_id)}\t${String(e.status)}\t${String(e.expires_at ?? "-")}\t${active || "-"}\n`);
+    }
+    return 0;
+  }
+
+  if (invocation.envAction === "status") {
+    const res = (await brokerJson(
+      deps,
+      config.token,
+      new URL(`${config.url}/v1/envs/${encodeURIComponent(invocation.envId)}`),
+      { method: "GET", timeoutMs: CATALOG_TIMEOUT_MS },
+    )) as { env: Record<string, unknown> };
+    deps.stdout(invocation.json ? `${JSON.stringify(res.env, null, 2)}\n` : formatEnvView(res.env));
+    return 0;
+  }
+
+  if (invocation.envAction === "close") {
+    const res = (await brokerJson(
+      deps,
+      config.token,
+      new URL(`${config.url}/v1/envs/${encodeURIComponent(invocation.envId)}`),
+      { method: "DELETE", timeoutMs: CATALOG_TIMEOUT_MS },
+    )) as { env: Record<string, unknown> };
+    deps.stdout(invocation.json ? `${JSON.stringify(res.env, null, 2)}\n` : formatEnvView(res.env));
+    return 0;
+  }
+
+  if (invocation.envAction === "exec") {
+    const timeoutS = invocation.timeoutS ?? 120;
+    const res = (await brokerJson(
+      deps,
+      config.token,
+      new URL(`${config.url}/v1/envs/${encodeURIComponent(invocation.envId)}/exec`),
+      {
+        method: "POST",
+        body: {
+          command: invocation.command,
+          ...(invocation.remoteCwd ? { cwd: invocation.remoteCwd } : {}),
+          timeout_s: timeoutS,
+        },
+        timeoutMs: (timeoutS + 30) * 1000,
+      },
+    )) as { exit_code: number; stdout?: string; stderr?: string };
+    if (res.stdout) deps.stdout(res.stdout);
+    if (res.stderr) deps.stderr(res.stderr.replace(/\n$/, ""));
+    return typeof res.exit_code === "number" ? res.exit_code : 1;
+  }
+
+  // open / grant: blocking approval long-poll with ADR-0006 bounded wait.
+  const repo = normalizeRepoIdentity(deps.gitRemote(canonicalCwd), canonicalCwd);
+  const { agent } = collectCallerContext(deps.env, canonicalCwd, deps.parentProcess);
+  const isOpen = invocation.envAction === "open";
+  const url = isOpen
+    ? new URL(`${config.url}/v1/envs`)
+    : new URL(`${config.url}/v1/envs/${encodeURIComponent(invocation.envId)}/grant`);
+  const body = isOpen
+    ? {
+        capabilities: invocation.capabilities,
+        ...(invocation.ttl ? { ttl: invocation.ttl } : {}),
+        reason: invocation.reason,
+        repo,
+        host: deps.hostname().slice(0, 200),
+        user: deps.username().slice(0, 200),
+        ...(agent ? { agent } : {}),
+      }
+    : {
+        capabilities: invocation.capabilities,
+        ...(invocation.ttl ? { ttl: invocation.ttl } : {}),
+        reason: invocation.reason,
+      };
+
+  deps.stderr(isOpen
+    ? "正在申请创建临时高权限环境（已推 Telegram 审批）…"
+    : `正在向环境 ${invocation.envId} 申请热追加能力（已推 Telegram 审批）…`);
+
+  let advertisedEnvId: string | undefined = isOpen ? undefined : invocation.envId;
+  let timedOut = false;
+  let result: { status?: string; env?: Record<string, unknown>; error?: string };
+  try {
+    result = (await brokerJson(deps, config.token, url, {
+      method: "POST",
+      body,
+      timeoutMs: HEADER_TIMEOUT_MS,
+      bodyTimeoutMsFromResponse: (response) => {
+        const hdr = response.headers.get("X-Secretary-Env-Id");
+        if (hdr) advertisedEnvId = hdr;
+        return APPROVAL_WAIT_MS;
+      },
+      onNetworkError: (error) => {
+        if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+          timedOut = true;
+          return new Error("等待审批超时");
+        }
+        return error instanceof Error ? error : new Error(String(error));
+      },
+    })) as { status?: string; env?: Record<string, unknown>; error?: string };
+  } catch (error) {
+    if (timedOut) {
+      const hint = advertisedEnvId
+        ? `审批卡仍在 Telegram 有效，请等 Owner 批准后查看：approved-secret env status ${advertisedEnvId}`
+        : "审批卡仍在 Telegram 有效，请等 Owner 批准后通过 approved-secret env list 查看状态";
+      deps.stderr(`尚未批准（${hint}）`);
+      return EXIT_PENDING_APPROVAL;
+    }
+    throw error;
+  }
+
+  if (result.status === "ready" || result.status === "granted") {
+    if (result.env) {
+      deps.stdout(invocation.json ? `${JSON.stringify(result.env, null, 2)}\n` : formatEnvView(result.env));
+    }
+    return 0;
+  }
+  if (result.status === "denied") {
+    deps.stderr("审批已拒绝");
+    return 1;
+  }
+  if (result.status === "timeout") {
+    deps.stderr("审批超时未处理，已自动取消");
+    return 1;
+  }
+  deps.stderr(`临时环境操作失败：${result.error ?? result.status ?? "未知错误"}`);
+  return 1;
+}
+
 export async function main(args: string[], deps: ClientDeps = defaultDeps): Promise<number> {
   let invocation: ParsedInvocation;
   try {
@@ -1974,6 +2273,10 @@ export async function main(args: string[], deps: ClientDeps = defaultDeps): Prom
 
     if (invocation.action === "write") {
       return await runWrite(invocation, config, canonicalCwd, deps);
+    }
+
+    if (invocation.action === "env") {
+      return await runEnv(invocation, config, canonicalCwd, deps);
     }
 
     // exec: exactly ONE blocking POST carries request + approval + credentials.
